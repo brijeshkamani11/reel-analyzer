@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (v0.3.0) · Any link, full downloads
+## v0.3.0 — 2026-12-06 · Any link, full downloads, Claude skill
 
 - **Any public video link** for `analyze_video` and the new tools: 1,800+ sites, generic web pages
   (`<video>`, embedded players, `og:video`, JSON-LD, `.m3u8`/`.mpd`/`.mp4` inside scripts), short and
@@ -39,7 +39,9 @@
 - **Claude skill** (`skills/reel-analyzer`): when to use each tool, what to ask, wording-to-option mapping,
   progress etiquette, troubleshooting playbook, offline fallback
 - Live stream refusal moved into the shared reader (applies to analysis too)
-- 44 offline tests
+- Fix: helper programs (ffmpeg, ffprobe, whisper.cpp, uv) no longer inherit stdin (could hang stdio mode)
+- A/V sync repair: lossless audio shift first, every attempt time-bounded
+- 45 offline tests; CI green on Windows, macOS, Linux and Docker
 
 ## v0.2.0 — 2026-12-06 · First public release
 

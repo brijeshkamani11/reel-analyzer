@@ -240,9 +240,9 @@ Claude loads whenever you share a video link or mention watching or downloading 
 - how to report progress without spamming,
 - a troubleshooting playbook, and what to do when the connector is offline.
 
-Install it in claude.ai under **Settings → Capabilities → Skills → Upload skill**. Upload a zip of the
-`skills/reel-analyzer` folder (releases from v0.3.0 will attach a ready `reel-analyzer.skill`). In Claude
-Code, copy the folder into `~/.claude/skills/`.
+Install it in claude.ai under **Settings → Capabilities → Skills → Upload skill**. Upload
+`reel-analyzer.skill` from the [latest release](https://github.com/brijeshkamani11/reel-analyzer/releases/latest),
+or a zip of the `skills/reel-analyzer` folder. In Claude Code, copy the folder into `~/.claude/skills/`.
 
 **Prompts (shortcuts).** The connector offers ready-made prompts in Claude's connector menu:
 *Analyze a video*, *Download a video*, *Extract audio*, *Fix the video connector*.
