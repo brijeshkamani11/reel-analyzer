@@ -218,8 +218,53 @@ def test_stdio_mode_lists_all_tools():
         async with Client(params, read_timeout_seconds=60) as c:
             return sorted(t.name for t in (await c.list_tools()).tools)
 
-    assert asyncio.run(go()) == ["analyze_video", "diagnose", "download_video", "find_videos",
-                                 "look_closer", "maintenance", "preferences", "status"]
+    assert asyncio.run(go()) == ["analyze_video", "deliver", "diagnose", "download_video", "find_videos",
+                                 "look_closer", "maintenance", "my_files", "preferences", "status"]
+
+
+def test_followup_deliver_reuses_existing_file_and_cloud_link(tmp_path, monkeypatch):
+    """'download it' → later 'give me a Drive link': same file, uploaded once, link reused."""
+    import asyncio
+
+    import delivery
+    import downloads
+
+    monkeypatch.setattr(downloads, "INDEX", tmp_path / "index.json")
+    monkeypatch.setitem(config.CFG, "cloud_remote", "gdrive:Test")
+    monkeypatch.setattr(delivery, "cloud_ready", lambda: (True, "gdrive:Test"))
+    uploads = []
+
+    def fake_upload(p):
+        uploads.append(p)
+        return "https://drive.google.com/open?id=FAKE123"
+
+    monkeypatch.setattr(delivery, "cloud_upload", fake_upload)
+    url = "https://www.youtube.com/watch?v=FOLLOWup001"
+    f = tmp_path / "video.mp4"
+    f.write_bytes(b"x" * 1000)
+    downloads.remember(url, downloads.normalize({}), [{"path": str(f), "sync": {}}], "SRK video", remote=True)
+    fid = downloads.file_id(f)
+
+    out1 = asyncio.run(server.deliver(url=url, via="cloud"))  # by link
+    out2 = asyncio.run(server.deliver(file_id=fid, via="cloud"))  # by file_id, later in the chat
+    assert "FAKE123" in out1 and "FAKE123" in out2 and "same link" in out2
+    assert len(uploads) == 1  # uploaded once, never downloaded again
+
+    with pytest.raises(Exception) as e:
+        asyncio.run(server.deliver(url="https://www.youtube.com/watch?v=NOTthere01", via="cloud"))
+    assert "download_video" in str(e.value) and "my_files" in str(e.value)
+
+    listing = asyncio.run(server.my_files())
+    assert fid in listing and "SRK video" in listing and "cannot" in listing.lower()
+
+    lines = server.download_followups(url, fid, remote=True)
+    assert any(f"deliver(file_id='{fid}', via='cloud')" in l for l in lines)
+    assert any("CANNOT" in l for l in lines)
+
+
+def test_instructions_tell_claude_files_live_on_the_server():
+    text = server.mcp.instructions
+    assert "deliver" in text and "CANNOT" not in text.upper().replace("CANNOT", "") and "other connectors" in text
 
 
 def test_prompts_are_offered():

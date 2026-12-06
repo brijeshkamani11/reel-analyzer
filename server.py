@@ -176,12 +176,24 @@ mcp = MCPServer(
         "first if they haven't chosen a quality, show the options briefly, then download_video with "
         "their choices. Give them the download link (remote) or file path (local) from the result.\n"
         "Tools: analyze_video (watch), look_closer (zoom into a time range), find_videos (list videos + "
-        "formats at any link), download_video (save the file; empty quality/container use the user's "
+        "formats at any link), deliver (send an already-downloaded file as a Drive/server/direct link), "
+        "my_files (what's on the server), download_video (save the file; empty quality/container use the user's "
         "saved defaults), preferences (remember the user's lasting choices: call set when they say "
         "'always…'/'from now on…'), status (quick health "
         "summary), diagnose (full live check of every dependency: Instagram, YouTube, GPU, CPU fallback, "
         "ffmpeg, Node, disk, cookies, Tailscale public access), maintenance (update_ytdlp / "
         "clear_cache / restart_server).\n"
+        "FOLLOW-UPS: the conversation is ongoing. When the user refers to a video handled earlier ('give me "
+        "a Drive link', 'the link is slow', 'send it again', 'now analyze it', 'just the audio', 'the one from "
+        "before'), continue with THESE tools using the file_id/url from the earlier result: deliver() for "
+        "Drive/server/direct links of an existing download (no re-download), analyze_video/look_closer for "
+        "analysis, download_video for new formats, my_files() if you lost track. Every result ends with a "
+        "'Follow-ups' list of exact calls. IMPORTANT: downloaded files live on the user's own server; Claude's "
+        "other connectors (Google Drive, Gmail, file uploads) cannot see or move them. Never use another "
+        "connector to upload/share these videos and never say it's impossible: deliver(via='cloud') uploads to "
+        "the user's Drive from the server.\n"
+        "Big files on a phone: if a result says the phone link is slow (🐢 relay) or the file is large "
+        "(>100 MB), offer deliver(via='cloud') proactively.\n"
         "Keep the user informed: every result has a 'What happened (process log)' section and may "
         "have '⚠ Warnings / fallbacks'. Briefly mention fallbacks (e.g. 'the GPU failed, so the "
         "slower CPU engine was used') and anything needing action (e.g. cookies expiring).\n"
@@ -257,7 +269,8 @@ async def analyze_video(url: str, frames: int = 0, prefer_captions: bool = True,
         "line of speech spoken during it (each line once), then the frame. Speech only: music and "
         "sound effects are not transcribed. Use look_closer(url, start, end) to zoom into any moment.",
     ]
-    return ["\n".join(header_lines(job, extra))] + build_timeline(shots, segs, job.duration)
+    return (["\n".join(header_lines(job, extra))] + build_timeline(shots, segs, job.duration)
+            + ["\n".join(analysis_followups(url))])
 
 
 @mcp.tool(
@@ -463,14 +476,12 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
         ok, msg = dlv.cloud_ready()
         if not ok:
             extra.append(f"↺ Cloud delivery not available: {msg}")
-        else:
+        else:  # same upload path as deliver(): background task with progress, link reused later
             for f in job.files:
-                if not f.get("cloud"):
-                    try:
-                        f["cloud"] = await anyio.to_thread.run_sync(dlv.cloud_upload, Path(f["path"]))
-                    except Exception as e:
-                        extra.append(f"↺ Cloud upload failed ({str(e)[:160]}); use the server link instead.")
-            extra += [f"☁ Cloud link ({Path(f['path']).name}): {f['cloud']}" for f in job.files if f.get("cloud")]
+                try:
+                    extra += ["", (await deliver(file_id=downloads.file_id(f["path"]), via="cloud"))]
+                except ToolError as e:
+                    extra.append(f"↺ Cloud upload failed ({str(e)[:200]}); use the server link instead.")
     elif delivery == "auto" and base and job.info and opts["mode"] == "video+audio" and not (start or end):
         d = dlv.direct_link(job.info, opts["quality"])
         got = max((dlv.height_of(f["sync"].get("video")) for f in job.files), default=0)
@@ -489,11 +500,172 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
         + (f", audio {opts['audio_format']}" if opts["mode"] == "audio_only" else "")
         + (f", clip {start or '0'}–{end or 'end'}" if (start or end) else ""),
         "", *downloads.file_lines(job, base), *extra, "",
-        "What happened:", steps, "",
+        "What happened:", steps,
+        *(download_followups(url, downloads.file_id(job.files[0]["path"]), bool(base)) if job.files else []), "",
         "Tell the user where the file is"
-        + (" and give them the download link (it opens in a phone browser; it expires)." if base else ".")
+        + (" and give them the download link (it opens in a phone browser)." if base else ".")
         + (" Mention the notes above (sync repair, fallbacks, delivery tips) briefly." if warn or extra else ""),
     ])
+
+
+SERVER_FILES_NOTE = ("Files are stored on the user's own Reel Analyzer server. Claude's other connectors (Google "
+                     "Drive, Gmail, etc.) CANNOT access them. Use deliver() to send a file to Drive/the phone.")
+
+
+def download_followups(url: str, fid: str, remote: bool) -> list[str]:
+    lines = ["", "Follow-ups (use these Reel Analyzer tools; nothing is downloaded again):",
+             f"- Google Drive link → deliver(file_id='{fid}', via='cloud')",
+             f"- New/faster download link → deliver(file_id='{fid}', via='server') or via='direct'",
+             f"- Analyze/summarize this video → analyze_video(url='{url}') (reuses this file)",
+             f"- Audio only → download_video(url='{url}', mode='audio_only')",
+             "- What's on the server → my_files()",
+             SERVER_FILES_NOTE]
+    return lines if remote else lines[:4] + lines[5:6]
+
+
+def analysis_followups(url: str) -> list[str]:
+    return ["", "Follow-ups (use these Reel Analyzer tools):",
+            f"- A moment in detail → look_closer(url='{url}', start, end)",
+            f"- Save the video → download_video(url='{url}') (then deliver(...) for a Drive link)",
+            f"- Audio/MP3 → download_video(url='{url}', mode='audio_only') (instant from the analyzed copy)",
+            "- Follow-up questions keep the analysis cached; repeat calls are instant."]
+
+
+@mcp.tool(
+    title="Deliver an existing file",
+    description=(
+        "Send a video that is ALREADY downloaded on the user's Reel Analyzer server another way, without "
+        "downloading it again. Use for follow-ups like 'give me a Google Drive link', 'the link is slow', "
+        "'send it again', 'direct link'. file_id comes from download_video/my_files results; or pass the video's "
+        "url. via: cloud (upload to the user's Google Drive/OneDrive via the server and return a share link) | "
+        "server (fresh download link) | direct (the site's own file link, if it allows). Files live on the server: "
+        "Claude's own Google Drive or other connectors cannot access them, so always use this tool for Drive."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
+)
+async def deliver(file_id: str = "", url: str = "", via: str = "cloud") -> str:
+    import delivery as dlv
+    import downloads
+
+    via = (via or "cloud").lower()
+    if via not in ("cloud", "server", "direct"):
+        raise ToolError("❌ via must be cloud, server or direct")
+    f = downloads.find_file(file_id, url)
+    if not f:
+        raise ToolError("❌ No downloaded file matches that "
+                        f"{'file_id' if file_id else 'link'} on the server: it was never downloaded or was already "
+                        "cleaned up. Call download_video(url=..., delivery='" + via + "') to download it again. "
+                        "Use my_files() to see what's available.")
+    name, size = f["path"].name, downloads.human_size(f["path"].stat().st_size)
+    head = [f"✅ {f['title']} ({size}; file_id {f['id']})"]
+    if via == "cloud":
+        ok, msg = dlv.cloud_ready()
+        if not ok:
+            raise ToolError(f"❌ Cloud delivery isn't set up on the server. {msg}")
+        keep = float(CFG.get("cloud_keep_hours", 24)) * 3600
+        if f.get("cloud") and time.time() - (f.get("cloud_at") or 0) < keep:
+            link, note = f["cloud"], "(already uploaded earlier; same link)"
+        else:
+            import tasks
+
+            def upload(task, path=f["path"]):
+                link = dlv.cloud_upload(path, task.set_progress)
+                downloads.set_file_field(path, cloud=link, cloud_at=time.time())
+                return link
+
+            task = tasks.start(f"cloud:{f['id']}", f"cloud upload: {f['title'][:40]}", upload)
+            deadline = time.time() + float(CFG["tool_time_budget_seconds"])
+            while task.running and time.time() < deadline:
+                await anyio.sleep(0.5)
+            if task.running:
+                return "\n".join(head + [
+                    f"⏳ Uploading to Google Drive — nothing has failed. Now: {task.progress or 'starting'} "
+                    f"({int(time.time() - task.started)} s so far; home upload speed is the limit).",
+                    f"Tell the user it's uploading, then call deliver(file_id='{f['id']}', via='cloud') again in "
+                    "about 60 s to get the link (the upload keeps running; nothing restarts)."])
+            if task.error:
+                tasks.forget(task.key)  # allow a fresh attempt next time
+                raise ToolError(failure_text("delivery", health.Failure(
+                    "unknown", f"Upload to the cloud drive failed: {task.error.message[:300]}",
+                    "Run diagnose (Cloud delivery line). The server link still works: deliver(via='server').",
+                    True, "The cloud drive didn't accept the upload (sign-in expired, full, or network).")))
+            link = task.result
+            note = f"(uploaded in {int((task.finished or time.time()) - task.started)} s)"
+        return "\n".join(head + [f"☁ Google Drive/cloud link {note}: {link}",
+                                 f"   Opens without signing in; deleted from the cloud {int(keep / 3600)} h after upload.",
+                                 "Give the user this link."])
+    if via == "server":
+        base = TRANSPORT.get("base") if TRANSPORT["mode"] == "http" else None
+        from urllib.parse import quote
+        lid = downloads.make_link(f["path"])
+        lines = head + ([f"⬇ Download link: {base}/dl/{lid}/{quote(name)}"] if base else [f"📁 File: {f['path']}"])
+        note = dlv.tailnet_note() if base else ""
+        return "\n".join(lines + ([note] if note else []) + ["Give the user the link (or path)."])
+    # direct
+    if not f.get("url"):
+        raise ToolError("❌ This file was downloaded before links were recorded, so a direct link can't be looked "
+                        "up. Use via='cloud' or via='server'.")
+    notes: list[str] = []
+    try:
+        info, _ = await anyio.to_thread.run_sync(lambda: media.fetch_info(f["url"], False, notes, []))
+    except media.StageError as e:
+        raise ToolError(failure_text(e.stage, e.failure, attempts=e.attempts))
+    d = dlv.direct_link(info, f["opts"].get("quality", "best"))
+    works, check = await anyio.to_thread.run_sync(dlv.verify_direct, d) if d else (False, "")
+    if not (d and works):
+        why = check or "the site delivers separate audio/video streams or chunks"
+        raise ToolError(f"❌ No working direct link for this video ({why}). Use deliver(file_id='{f['id']}', "
+                        "via='cloud') for a fast Drive link instead.")
+    return "\n".join(head + dlv.describe_direct(d) + ["Give the user the direct link and its notes."])
+
+
+@mcp.tool(
+    title="My files on the server",
+    description=(
+        "List videos already on the user's Reel Analyzer server: downloads (file_id, title, size, links, how long "
+        "they're kept) and analyzed videos (cached for follow-ups). Use when the user refers to an earlier video "
+        "('the one from before', 'send it again', 'that SRK video') or asks what's stored."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+async def my_files() -> str:
+    import downloads
+
+    now = time.time()
+    keep = float(CFG.get("download_keep_hours_after_fetch", 24)) * 3600
+    maxu = float(CFG.get("download_unfetched_max_days", 7)) * 86400
+    lines = ["Downloads on the server (newest first):"]
+    for f in downloads.list_files()[:30]:
+        if f["remote"]:
+            left = (f["fetched"] + keep - now) if f["fetched"] else (f["created"] + maxu - now)
+            when = (f"downloaded by the user; deleted in {fmt_ts(max(0, left))}" if f["fetched"]
+                    else f"not downloaded yet; kept up to {fmt_ts(max(0, left))}")
+        else:
+            when = "local file (kept)"
+        o = f["opts"]
+        lines.append(f"- {f['id']}: {f['title'][:70]} | {downloads.human_size(f['path'].stat().st_size)} | "
+                     f"{o.get('quality')} {o.get('mode')} | {when}" + (" | ☁ in cloud" if f.get("cloud") else "")
+                     + (f" | {f['url']}" if f.get("url") else ""))
+    if len(lines) == 1:
+        lines.append("- (none)")
+    lines.append("")
+    lines.append("Analyzed videos (cached; deleted 24 h after last use):")
+    from config import CACHE_DIR
+    found = False
+    for d in sorted(CACHE_DIR.glob("*/meta.json"), key=lambda p: jobs.last_used(p.parent), reverse=True)[:20]:
+        try:
+            m = json.loads(d.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        found = True
+        age = now - jobs.last_used(d.parent)
+        lines.append(f"- {(m['info'].get('title') or d.parent.name)[:70]} | {fmt_ts(m.get('duration') or 0)} | "
+                     f"last used {fmt_ts(age)} ago | {m['info'].get('webpage_url') or ''}")
+    if not found:
+        lines.append("- (none)")
+    lines += ["", "Use deliver(file_id=..., via='cloud'|'server'|'direct') to send a download again, or "
+                  "analyze_video/look_closer with the url for analyzed videos.", SERVER_FILES_NOTE]
+    return "\n".join(lines)
 
 
 @mcp.tool(

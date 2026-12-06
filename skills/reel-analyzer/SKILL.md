@@ -16,6 +16,8 @@ quality and format the user wants.
 | `look_closer(url, start, end, frames=8)` | A moment the timeline doesn't show well: fast cuts, small text, "what happens at 0:42" |
 | `find_videos(url)` | What's at a link: how many videos, qualities, sizes, audio tracks, subtitles, DRM/live flags |
 | `download_video(url, ...)` | Saving the file, a clip, or the audio only |
+| `deliver(file_id or url, via)` | Sending an **already downloaded** file again: Drive link (`cloud`), new server link, or direct link. No re-download |
+| `my_files()` | What's on the server: downloads (file_id, links, time left) and analyzed videos |
 | `preferences(action, ...)` | Remembering lasting choices ("always 720p", "summaries in Hindi") |
 | `status()` / `diagnose()` | Quick health summary / full live check of every dependency |
 | `maintenance(action)` | `update_ytdlp`, `clear_cache`, `restart_server`. Only with the user's OK |
@@ -34,6 +36,21 @@ Most messages fall into one of these. Pick the matching path without asking when
 | "analyze it and also download it" | **Both.** Download first, then analyze: analysis reuses the downloaded file, so nothing is fetched twice |
 | "always…", "from now on…", "I prefer…" about quality/format/language | **Remember.** `preferences(action="set", …)` and confirm in one line |
 | "it's not working", errors, "is the connector OK?" | **Troubleshoot.** `diagnose`, see section 6 |
+
+### Follow-ups in the same chat
+
+Videos live on the **user's own server**. Claude's other connectors (Google Drive, Gmail, uploads) cannot see
+or move them, so never reach for those, and never say a file "can't be uploaded". Use these instead:
+
+| Follow-up | Call |
+|---|---|
+| "give me a Drive link", "the link is slow" | `deliver(file_id=…, via="cloud")` (file_id from the earlier result) |
+| "send the link again", "new link" | `deliver(file_id=…, via="server")` |
+| "now analyze it", "what does it say" | `analyze_video(url=…)`: reuses the downloaded file |
+| "just the audio" | `download_video(url=…, mode="audio_only")` |
+| "the video from before", unsure which | `my_files()`, then the matching call |
+
+Every tool result ends with a **Follow-ups** list of exact calls; prefer those.
 
 ## 2. Ask only what changes the outcome
 

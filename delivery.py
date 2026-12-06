@@ -145,8 +145,11 @@ def tailnet_status() -> dict:
     self_ = st.get("Self") or {}
     peers = list((st.get("Peer") or {}).values())
     phones = [p for p in peers if (p.get("OS") or "").lower() in ("ios", "android")]
+    online = [p for p in phones if p.get("Online")]
     return {"on_tailnet": bool(self_.get("Online")), "host": (self_.get("DNSName") or "").rstrip("."),
-            "phones": [p.get("HostName") for p in phones], "phones_online": [p.get("HostName") for p in phones if p.get("Online")]}
+            "phones": [p.get("HostName") for p in phones], "phones_online": [p.get("HostName") for p in online],
+            # no direct address in use → traffic goes through a DERP relay (slow)
+            "relayed": [f"{p.get('Relay') or '?'} relay" for p in online if not p.get("CurAddr")]}
 
 
 def tailnet_note() -> str:
@@ -154,8 +157,14 @@ def tailnet_note() -> str:
     if not t.get("on_tailnet"):
         return ""
     if t["phones_online"]:
-        return (f"🚀 Your phone ({', '.join(t['phones_online'])}) is on your Tailscale network: the download link "
-                "goes directly to this PC (no public relay); on home Wi-Fi it runs at local network speed.")
+        names = ", ".join(t["phones_online"])
+        if t.get("relayed"):
+            return (f"🐢 Your phone ({names}) is on Tailscale but connected through a relay server "
+                    f"({', '.join(t['relayed'])}), not directly (usual on mobile data), so the server link is slow. "
+                    "For big files, a Drive link (deliver via='cloud') is faster; on the same Wi-Fi as this PC the "
+                    "link becomes fast.")
+        return (f"🚀 Your phone ({names}) connects directly to this PC over Tailscale: the download link "
+                "goes peer-to-peer (fast; at home it runs at local network speed).")
     if t["phones"]:
         return ("🚀 Tip: open the Tailscale app on your phone before tapping the link; it then downloads "
                 "directly from this PC instead of through the public relay.")
@@ -215,8 +224,9 @@ def cloud_cleanup() -> list[str]:
     return old
 
 
-def cloud_upload(path: Path) -> str:
-    """Copy the file to the user's cloud folder and return a share link."""
+def cloud_upload(path: Path, on_progress=None) -> str:
+    """Copy the file to the user's cloud folder and return a share link.
+    on_progress(text) receives rclone's live status ('45% of 168 MiB, 620 KiB/s, ETA 2m10s')."""
     ok, remote = cloud_ready()
     if not ok:
         raise RuntimeError(remote)
@@ -227,10 +237,18 @@ def cloud_upload(path: Path) -> str:
         lines = [l for l in stderr.splitlines() if "NOTICE" not in l and l.strip()]
         return " | ".join(lines)[-400:] or stderr[-400:]
 
-    r = subprocess.run([*exe, "copy", str(path), dest], capture_output=True, stdin=subprocess.DEVNULL,
-                       text=True, timeout=7200)
-    if r.returncode:
-        raise RuntimeError(f"rclone upload failed: {errors(r.stderr)}")
+    import re as _re
+    proc = subprocess.Popen([*exe, "copy", str(path), dest, "--stats", "2s", "--stats-one-line", "-v"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            text=True, errors="replace")
+    tail: list[str] = []
+    for line in proc.stderr:  # stream progress while uploading
+        tail = (tail + [line])[-40:]
+        m = _re.search(r"([\d.]+ \w?i?B) / ([\d.]+ \w?i?B), (\d+)%, ([\d.]+ \w?i?B/s), ETA (\S+)", line)
+        if m and on_progress:
+            on_progress(f"{m.group(3)}% of {m.group(2)}, {m.group(4)}, about {m.group(5)} left")
+    if proc.wait(timeout=7200):
+        raise RuntimeError(f"rclone upload failed: {errors(''.join(tail))}")
     hours = int(CFG.get("download_link_hours", 24))
     r = subprocess.run([*exe, "link", f"{dest}/{path.name}", "--expire", f"{hours}h"],
                        capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)

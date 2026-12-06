@@ -250,9 +250,53 @@ def remember(url: str, opts: dict, files: list[dict], title: str, remote: bool =
     with _index_lock:
         idx = _load_index()
         entries = [e for e in idx.get(video_key(url), []) if e["opts"] != opts]
-        entries.append({"opts": opts, "title": title, "created": time.time(), "remote": remote,
+        entries.append({"opts": opts, "title": title, "created": time.time(), "remote": remote, "url": url,
                         "files": [{"path": f["path"], "sync": f["sync"], "fetched": None} for f in files]})
         idx[video_key(url)] = entries[-10:]
+        INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+
+
+def file_id(path: Path | str) -> str:
+    """Short stable ID for a downloaded file, used by deliver()/my_files()."""
+    return hashlib.sha1(str(path).encode()).hexdigest()[:10]
+
+
+def list_files() -> list[dict]:
+    """Every downloaded file still on disk, newest first, with its index entry."""
+    out = []
+    for key, entries in _load_index().items():
+        for e in entries:
+            for f in e["files"]:
+                p = Path(f["path"])
+                if p.is_file():
+                    out.append({"id": file_id(p), "key": key, "path": p, "title": e["title"], "opts": e["opts"],
+                                "url": e.get("url", ""),
+                                "created": e.get("created", 0), "remote": e.get("remote", True),
+                                "fetched": f.get("fetched"), "cloud": f.get("cloud"), "cloud_at": f.get("cloud_at"),
+                                "sync": f.get("sync", {})})
+    return sorted(out, key=lambda x: x["created"], reverse=True)
+
+
+def find_file(fid: str = "", url: str = "") -> dict | None:
+    """By file ID, or the newest full download of a link (falls back to any download of it)."""
+    files = list_files()
+    if fid:
+        return next((f for f in files if f["id"] == fid.strip()), None)
+    if url:
+        mine = [f for f in files if f["key"] == video_key(url)]
+        full = [f for f in mine if f["opts"].get("mode") == "video+audio" and f["opts"].get("start") is None]
+        return (full or mine or [None])[0]
+    return None
+
+
+def set_file_field(path: Path, **fields) -> None:
+    with _index_lock:
+        idx = _load_index()
+        for entries in idx.values():
+            for e in entries:
+                for f in e["files"]:
+                    if Path(f["path"]) == path:
+                        f.update(fields)
         INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
 
 
@@ -527,7 +571,7 @@ def file_lines(j: DownloadJob, base_url: str | None) -> list[str]:
         s = f["sync"]
         p = Path(f["path"])
         desc = ", ".join(x for x in [s.get("video"), s.get("audio"), fmt_ts(s.get("duration") or 0)] if x)
-        out.append(f"📁 {p.name}  ({human_size(f['size'])}; {desc})")
+        out.append(f"📁 {p.name}  ({human_size(f['size'])}; {desc}; file_id {file_id(p)})")
         out.append(f"   saved at: {p}")
         if base_url:
             from urllib.parse import quote

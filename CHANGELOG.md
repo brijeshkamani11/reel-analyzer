@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Follow-ups that work**: new `deliver(file_id|url, via)` sends an already-downloaded file as a Drive / server /
+  direct link without re-downloading (Drive link uploaded once, then reused); new `my_files()` lists what's on
+  the server. Every result ends with exact follow-up calls, and the server instructions tell Claude that files
+  live on the user's server (Claude's own Drive/other connectors can't reach them)
+- Tailscale note now tells direct vs relayed connections (relays are slow; suggests a Drive link)
+- 53 offline tests
+
 ## v0.3.1 — 2026-12-06 · Faster delivery, Google Drive, automatic cleanup
 
 - `download_video(delivery=…)`:
