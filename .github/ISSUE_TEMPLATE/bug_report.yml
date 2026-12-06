@@ -1,0 +1,44 @@
+name: Bug report
+description: Something failed or behaved unexpectedly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks! Please **remove tokens, connector URLs, cookies and personal links** before posting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Process log / error message
+      description: Paste the "What happened (process log)" section or the ❌ error text from Claude's tool result.
+      render: text
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: diagnose output
+      description: Ask Claude to run `diagnose` and paste the result (it contains no secrets).
+      render: text
+  - type: dropdown
+    id: setup
+    attributes:
+      label: How are you running it?
+      options:
+        - Claude Code (stdio)
+        - Claude Desktop (stdio)
+        - claude.ai / phone via tunnel
+        - Docker / hosted server
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS, GPU, Python and yt-dlp version
+      placeholder: "Ubuntu 24.04, RTX 3060, Python 3.12, yt-dlp 2026.12.06"

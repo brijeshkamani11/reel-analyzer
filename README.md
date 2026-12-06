@@ -1,15 +1,42 @@
-# Reel Analyzer: let Claude "watch" Instagram Reels and YouTube videos
+# Reel Analyzer
+
+**Let Claude watch Instagram Reels and YouTube videos — speech *and* visuals, in sync.**
+
+[![CI](https://github.com/brijeshkamani11/reel-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/brijeshkamani11/reel-analyzer/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)
+![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2.svg)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-lightgrey.svg)
 
 An [MCP](https://modelcontextprotocol.io) server that gives Claude eyes and ears for short videos.
-You share an Instagram Reel or a YouTube video/Short link → it downloads the video, transcribes the
-speech (GPU whisper.cpp, CPU fallback) and picks a frame at every visual change. Claude then gets a
-**time-synced timeline**: each frame next to the speech heard while it was on screen.
+Share a Reel or a YouTube link with Claude (even from the phone app's **Share** button). The server
+downloads the video, transcribes the speech on your GPU and picks a frame at every visual change.
+Claude gets a **time-synced timeline**, each frame next to the words spoken while it was on screen,
+so it can explain the hook, read on-screen text, summarize, translate or critique the edit.
 
+```text
+━━ Frame 3/12 · on screen 0:04.1–0:07.9 · hard cut to a new shot · image at 0:04.6
+🗣 [0:04.2–0:06.0] First, toast the cumin seeds in a dry pan
+🗣 [0:06.0–0:07.8] until they smell nutty, about thirty seconds
+[frame image]
+━━ Frame 4/12 · on screen 0:07.9–0:09.4 · picture changed (zoom/new element) · image at 0:08.3
+🗣 (no speech during this shot — visuals/music only)
+[frame image]
 ```
-━━ Frame 4/16 · on screen 0:06.8–0:10.8 · picture changed · image at 0:07.6
-🗣 [0:07.2–0:09.5] 17 साल का एक ओडिनरी लड़का
-🗣 [0:09.5–0:11.0] जिसे ट्रेडिंग में इंट्रेस्ट तो है
-[frame image: "RAJU · 17 SAAL" title card]
+<sub>Illustrative example of what Claude receives.</sub>
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["You share a link<br/>(Claude app, claude.ai,<br/>Claude Code/Desktop)"] --> B[Claude]
+    B -- "analyze_video / look_closer" --> C["Reel Analyzer<br/>(MCP server on your PC<br/>or in Docker)"]
+    C --> D["yt-dlp<br/>download ~720p"]
+    D --> E["whisper.cpp on GPU<br/>(CPU fallback)<br/>timestamped speech"]
+    D --> F["ffmpeg<br/>frame at each<br/>visual change"]
+    E --> G["Time-synced timeline<br/>+ process log"]
+    F --> G
+    G --> B
 ```
 
 **Features**
@@ -24,8 +51,9 @@ speech (GPU whisper.cpp, CPU fallback) and picks a frame at every visual change.
 - Runs locally (Claude Code / Claude Desktop), behind a tunnel (claude.ai and the Claude phone app)
   or in Docker on a server
 
-> Only download videos you have the right to use. Downloading from Instagram with your account
-> breaks Instagram's terms; keep it to personal, low-volume use.
+> **Responsible use:** only analyze videos you have the right to use. Downloading from Instagram
+> with your account breaks Instagram's terms; keep it to personal, low-volume use. This project is
+> not affiliated with or endorsed by Instagram/Meta, YouTube/Google or Anthropic.
 
 ---
 
@@ -215,12 +243,43 @@ Settings come from (later wins): defaults → `~/.reel-analyzer/config.json` →
 
 | Setup | Status |
 |---|---|
-| Windows 11 + AMD RX 6500M (Vulkan), claude.ai and phone via Tailscale | ✅ Used daily by the author: Hindi reel in ~18 s |
+| Windows 11 + AMD RX 6500M (Vulkan), claude.ai and phone via Tailscale | ✅ Maintainer's daily setup: 49 s Hindi reel analyzed in ~18 s |
 | Windows, Linux, macOS: offline tests + stdio + HTTP auth | ✅ GitHub Actions on every push |
 | Docker (CPU) | ✅ Builds and passes a health check in CI and locally |
 | Claude Code / Claude Desktop via `--stdio` | ✅ Protocol tested (tools list over stdio) |
 | NVIDIA on Windows (official CUDA build), Linux CUDA/Vulkan builds, Apple Metal | ⚠️ Installer paths written but **not yet tested on real hardware**. Please open an issue with the output |
 | Instagram from cloud or datacenter servers | ⚠️ Often blocked by Instagram; home connections work best |
+
+If you run it on hardware marked ⚠️, please
+[report how it went](https://github.com/brijeshkamani11/reel-analyzer/issues/new?template=hardware_report.yml);
+that's how those rows turn green.
+
+## Troubleshooting / FAQ
+
+Start by asking Claude to **run `diagnose`**. It checks every part live and says what to fix.
+
+| Symptom | Likely cause → fix |
+|---|---|
+| Instagram: `auth` / "login required" | Session missing or expired → re-export cookies (`python install.py --cookies <file>`), then restart |
+| Instagram: `rate_limited` | Too many requests → wait 10–15 min (the server cools down by itself) |
+| YouTube: `bot_check` | YouTube is suspicious of this connection → wait 10–30 min; on servers, use a home connection or YouTube cookies |
+| `extractor_broken` | The site changed → ask Claude to run `maintenance(update_ytdlp)` |
+| "GPU failed, CPU engine used" | Driver or device issue → `diagnose` GPU line; re-run `python install.py`; check `gpu_device` |
+| Very slow speech on CPU | Expected for long or non-English audio → install the GPU engine, or set `whisper_model` to `base` |
+| claude.ai says the connector is unreachable | The PC is off or asleep, or the tunnel is down → `diagnose` "Public access" line |
+| Windows: "DLL load failed … filename too long" | Deep folder path → keep the venv at the short path (`start.ps1` and `install.py` do this) |
+| "Still working — call again" | Long video → it continues in the background; call again in the suggested time |
+
+**Does Claude hear music or sound effects?** No. Only speech is transcribed. Visuals are covered by frames.<br>
+**Does my data leave my machine?** Video processing is local. Claude receives the transcript and frames.
+Cookies and the token never leave the server.<br>
+**Can several people use one server?** Yes, through the HTTP endpoint and the shared token, with an hourly
+limit on new videos. Per-user accounts aren't built in.
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Report security
+problems privately: [SECURITY.md](SECURITY.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Development
 

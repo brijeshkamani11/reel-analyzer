@@ -1,0 +1,32 @@
+name: Hardware report
+description: Tell us whether install.py and the GPU engine worked on your machine (success reports help too!)
+labels: [hardware-report]
+body:
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Worked (GPU engine active)
+        - Worked, but fell back to CPU
+        - Failed
+    validations:
+      required: true
+  - type: input
+    id: hw
+    attributes:
+      label: OS + GPU
+      placeholder: "Windows 11 + RTX 4070 / Ubuntu 24.04 + Radeon 7800 XT / macOS 15 + M3"
+    validations:
+      required: true
+  - type: textarea
+    id: install
+    attributes:
+      label: install.py output
+      description: Paste the full output of `python install.py` (it contains no secrets except the token in the connector URL line; please remove that).
+      render: text
+  - type: input
+    id: speed
+    attributes:
+      label: Speed (optional)
+      placeholder: "60 s reel analyzed in 20 s"
