@@ -90,7 +90,7 @@ class Job:
             meta = json.loads((self.dir / "meta.json").read_text(encoding="utf-8"))
             tr = json.loads((self.dir / "transcript.json").read_text(encoding="utf-8"))
             video = self.dir / meta["video"]
-            if not video.exists() or time.time() - meta["created"] > CFG["cache_hours"] * 3600:
+            if not video.exists() or time.time() - last_used(self.dir) > CFG["cache_hours"] * 3600:
                 return False
         except Exception:
             return False
@@ -244,6 +244,7 @@ class Job:
         self.save("meta.json", {"info": self.info, "duration": self.duration, "video": self.video.name,
                                 "created": time.time(), "notes": self.notes, "n_changes": self.n_changes,
                                 "log": self.log})
+        (self.dir / ".last_used").touch()
         self.stage, self.finished = "done", time.time()
 
 
@@ -254,6 +255,22 @@ _reg_lock = threading.Lock()
 _runner = ThreadPoolExecutor(max_workers=3, thread_name_prefix="job")
 
 
+def last_used(d: Path) -> float:
+    """When this cached video was last used (analyze, look_closer, follow-up, audio reuse)."""
+    marker = d / ".last_used"
+    try:
+        return marker.stat().st_mtime if marker.exists() else d.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def touch(key: str) -> None:
+    """Mark a cached video as used now: the 24 h retention clock restarts from here."""
+    d = CACHE_DIR / key
+    if d.is_dir():
+        (d / ".last_used").touch()
+
+
 def get_job(url: str, want_captions: bool = True, before_new=None) -> Job:
     """before_new(): called only when real work (a new download) is about to start; it may raise
     to refuse (e.g. rate limit). Cached and in-progress videos never trigger it."""
@@ -261,8 +278,10 @@ def get_job(url: str, want_captions: bool = True, before_new=None) -> Job:
     with _reg_lock:
         job = _jobs.get(key)
         if job:
-            fresh = time.time() - job.started < CFG["cache_hours"] * 3600
+            fresh = time.time() - last_used(job.dir) < CFG["cache_hours"] * 3600 and job.dir.is_dir() \
+                if job.done else True
             if job.error is None and fresh:
+                touch(key)
                 return job  # running or done: share it
             if job.error is not None:
                 wait = COOLDOWN.get(job.error.failure.kind, 0)
@@ -273,6 +292,7 @@ def get_job(url: str, want_captions: bool = True, before_new=None) -> Job:
         job = Job(url, key)
         if job.load_from_disk():
             _jobs[key] = job
+            touch(key)
             return job
         if before_new:
             try:
@@ -287,20 +307,23 @@ def get_job(url: str, want_captions: bool = True, before_new=None) -> Job:
     return job
 
 
-def prune_cache(keep: str = "") -> None:
-    """Delete cache entries older than cache_hours, then oldest-first above cache_max_gb."""
+def prune_cache(keep: str = "") -> list[str]:
+    """Delete analysis data not used for cache_hours (24 h after its LAST use), then oldest-first
+    above cache_max_gb. Returns the removed keys."""
+    removed: list[str] = []
     try:
         if not CACHE_DIR.exists():
-            return
+            return removed
         now, entries = time.time(), []
         active = {k for k, j in _jobs.items() if not j.done}
         for d in CACHE_DIR.iterdir():
             if not d.is_dir() or d.name in active or d.name == keep:
                 continue
-            mtime = d.stat().st_mtime
+            mtime = last_used(d)
             if now - mtime > CFG["cache_hours"] * 3600:
                 shutil.rmtree(d, ignore_errors=True)
                 _jobs.pop(d.name, None)
+                removed.append(d.name)
                 continue
             size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
             entries.append((mtime, size, d))
@@ -310,9 +333,11 @@ def prune_cache(keep: str = "") -> None:
                 break
             shutil.rmtree(d, ignore_errors=True)
             _jobs.pop(d.name, None)
+            removed.append(d.name)
             total -= size
     except Exception as e:
         log.warning("cache prune failed: %s", e)
+    return removed
 
 
 def cache_summary() -> dict:

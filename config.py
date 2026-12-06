@@ -35,7 +35,16 @@ DEFAULT_CONFIG = {
     "allow_private_networks": False,  # never fetch links that resolve to LAN/loopback/cloud-metadata IPs
     "download_dir": "",  # empty = ~/Downloads/Reel Analyzer (or <data dir>/downloads in Docker)
     "download_max_gb": 4.0,  # refuse single files larger than this
-    "download_link_hours": 24,  # lifetime of the /dl/... links given to remote users
+    "download_link_hours": 24,  # (legacy) links now live as long as their file is kept
+    # Retention (cleanup runs every cleanup_interval_minutes):
+    #   analysis data → deleted cache_hours after its LAST use (follow-ups restart the clock)
+    #   remote downloads → kept until downloaded via their link (max download_unfetched_max_days),
+    #                      then deleted download_keep_hours_after_fetch later
+    #   cloud copies → deleted cloud_keep_hours after upload; local (stdio) downloads are never deleted
+    "download_keep_hours_after_fetch": 24,
+    "download_unfetched_max_days": 7,
+    "cloud_keep_hours": 24,
+    "cleanup_interval_minutes": 30,
     "cloud_remote": "",  # rclone remote for delivery="cloud", e.g. "gdrive:Reel Analyzer" (after `rclone config`)
     "rclone_config": "",  # empty = <data dir>/rclone.conf when it exists, else rclone's default location
     "reuse_downloads": True,  # analyze_video reuses a full download of the same link instead of re-downloading

@@ -114,6 +114,14 @@ mention any "↺" sync repair or reuse note from the result in a few words.
 - Direct links expire (the result says when). If one is network-locked, it works on the same Wi-Fi as the
   server but not on mobile data; say so.
 
+**How long things are kept** (tell the user once when you hand over a link):
+- Server download links work until the user downloads the file (up to 7 days). The file is deleted
+  24 h after that.
+- Cloud copies are deleted 24 h after upload.
+- Analysis data is deleted 24 h after its last use; any follow-up keeps it alive.
+- Downloads for a local user (same computer) are their own files and are never deleted.
+- If a link no longer works, the file was cleaned up: just download again.
+
 **Process log and warnings.** Every result has a "What happened" log and may have "⚠ Warnings / fallbacks". Mention
 fallbacks in one plain sentence (e.g. "the GPU wasn't available, so it used the slower CPU engine") and anything
 the user must act on (e.g. "your Instagram sign-in expires in 2 days"). Don't paste the whole log.

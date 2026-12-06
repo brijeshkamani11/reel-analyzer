@@ -14,7 +14,15 @@
   (no public relay)
 - `find_videos` says whether a usable direct link exists; `preferences` gains `default_delivery`
 - Skill: delivery guidance and phrase mapping ("just the link" → direct, "put it in my Drive" → cloud)
-- 48 offline tests
+- Google Drive delivery tested end to end; rclone config kept in the data folder (Windows packaged-app
+  AppData redirection); `diagnose` checks cloud reachability and the retiring shared Google client ID
+- **Automatic cleanup** every 30 min:
+  - analysis data: 24 h after its *last use* (follow-ups restart the clock)
+  - remote downloads: kept until downloaded via their link (max 7 days), then 24 h after
+  - cloud copies: 24 h after upload
+  - dead links: removed
+  - local users' downloads: never deleted
+- 51 offline tests
 
 ## v0.3.0 — 2026-12-06 · Any link, full downloads, Claude skill
 

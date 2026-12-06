@@ -196,6 +196,25 @@ def cloud_ready() -> tuple[bool, str]:
     return True, remote
 
 
+def cloud_cleanup() -> list[str]:
+    """Delete files older than cloud_keep_hours from the cloud folder (only that folder)."""
+    ok, remote = cloud_ready()
+    if not ok:
+        return []
+    hours = float(CFG.get("cloud_keep_hours", 24))
+    exe = [rclone_exe(), *rclone_config()]
+    listing = subprocess.run([*exe, "lsf", remote, "--files-only", "--min-age", f"{hours}h"],
+                             capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=300)
+    old = [l for l in listing.stdout.splitlines() if l.strip()]
+    if not old:
+        return []
+    r = subprocess.run([*exe, "delete", remote, "--min-age", f"{hours}h"],
+                       capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=600)
+    if r.returncode:
+        raise RuntimeError(r.stderr[-300:])
+    return old
+
+
 def cloud_upload(path: Path) -> str:
     """Copy the file to the user's cloud folder and return a share link."""
     ok, remote = cloud_ready()

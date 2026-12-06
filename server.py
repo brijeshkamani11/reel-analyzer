@@ -437,7 +437,7 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
                        "so they must be merged on the server")
         direct_note = f"↺ No direct link possible ({why_not}); downloaded via the server instead."
     t0 = time.time()
-    job = downloads.get_job(url, opts, before_new=check_rate_limit)
+    job = downloads.get_job(url, opts, before_new=check_rate_limit, remote=TRANSPORT["mode"] == "http")
     deadline = t0 + float(CFG["tool_time_budget_seconds"])
     last = None
     while not job.done.is_set() and time.time() < deadline:
@@ -683,6 +683,39 @@ async def maintenance(action: str) -> str:
 
 # ================================================================ entry point
 
+def cleanup_once() -> dict:
+    """Retention: analysis data 24 h after last use; remote downloads 24 h after they were downloaded
+    (kept until then, max download_unfetched_max_days); cloud copies after cloud_keep_hours; dead links."""
+    import delivery
+    import downloads
+
+    report = {"analysis": jobs.prune_cache(), "downloads": downloads.cleanup_downloads(),
+              "links": downloads.prune_links(), "cloud": []}
+    try:
+        report["cloud"] = delivery.cloud_cleanup()
+    except Exception as e:
+        log.warning("cloud cleanup failed: %s", e)
+        health.record("cleanup", False, f"cloud cleanup failed: {e}", "Run diagnose; check the rclone sign-in.")
+    removed = {k: v for k, v in report.items() if v}
+    if removed:
+        log.info("cleanup removed: %s", removed)
+        health.record("cleanup", True, f"removed {sum(len(v) if isinstance(v, list) else v for v in removed.values())} "
+                                       f"item(s): " + "; ".join(f"{k}: {v if isinstance(v, int) else len(v)}" for k, v in removed.items()))
+    return report
+
+
+def start_cleanup_loop() -> None:
+    def loop():
+        while True:
+            try:
+                cleanup_once()
+            except Exception:
+                log.exception("cleanup failed")
+            time.sleep(max(5, int(CFG.get("cleanup_interval_minutes", 30))) * 60)
+
+    threading.Thread(target=loop, name="cleanup", daemon=True).start()
+
+
 class Gate:
     """ASGI front door for HTTP mode.
     /healthz                         → 200 {"ok": true} (no secrets; for Docker/monitoring)
@@ -715,6 +748,8 @@ class Gate:
                 file = downloads.resolve_link(parts[2]) if len(parts) >= 3 else None
                 if not file:
                     return await self._reply(send, 404, {"error": "link expired or not found"})
+                if scope["method"] == "GET":
+                    downloads.mark_fetched(file)  # download started: the 24 h deletion clock begins
                 return await FileResponse(file, filename=file.name)(scope, receive, send)
             if path == "/mcp" or path == f"/{self.token}/mcp":
                 if path == "/mcp":
@@ -756,7 +791,7 @@ def main() -> None:
     log.info("Transcription engine: %s", "GPU (whisper.cpp)" if media.gpu_available() else "CPU (faster-whisper)")
     if not media.gpu_available():
         threading.Thread(target=media.get_cpu_model, daemon=True).start()
-    jobs.prune_cache()
+    start_cleanup_loop()  # runs now and every cleanup_interval_minutes
     for w in health.proactive_warnings():
         log.warning("ACTION NEEDED: %s", w)
 

@@ -198,10 +198,13 @@ def _load_links() -> dict:
 
 
 def make_link(path: Path) -> str:
+    """A link that works as long as the file is kept (until downloaded + 24 h, max download_unfetched_max_days)."""
     with _links_lock:
-        links = {k: v for k, v in _load_links().items() if v["expires"] > time.time()}
+        links = {k: v for k, v in _load_links().items() if v["expires"] > time.time() and Path(v["path"]).exists()}
         lid = secrets.token_urlsafe(24)
-        links[lid] = {"path": str(path), "expires": time.time() + float(CFG.get("download_link_hours", 24)) * 3600}
+        life = float(CFG.get("download_unfetched_max_days", 7)) * 86400 + \
+            float(CFG.get("download_keep_hours_after_fetch", 24)) * 3600
+        links[lid] = {"path": str(path), "expires": time.time() + life}
         LINKS.write_text(json.dumps(links), encoding="utf-8")
         return lid
 
@@ -212,6 +215,15 @@ def resolve_link(lid: str) -> Path | None:
         return None
     p = Path(v["path"])
     return p if p.is_file() else None
+
+
+def prune_links() -> int:
+    with _links_lock:
+        links = _load_links()
+        keep = {k: v for k, v in links.items() if v["expires"] > time.time() and Path(v["path"]).exists()}
+        if len(keep) != len(links):
+            LINKS.write_text(json.dumps(keep), encoding="utf-8")
+        return len(links) - len(keep)
 
 
 # ---------------------------------------------------------------- reuse (shared with analyze_video)
@@ -232,14 +244,67 @@ def _load_index() -> dict:
         return {}
 
 
-def remember(url: str, opts: dict, files: list[dict], title: str) -> None:
+def remember(url: str, opts: dict, files: list[dict], title: str, remote: bool = True) -> None:
+    """Record a finished download. remote=True: made for a remote user (phone / claude.ai over HTTP),
+    so the retention rules apply; remote=False: a local user's own saved file, never auto-deleted."""
     with _index_lock:
         idx = _load_index()
         entries = [e for e in idx.get(video_key(url), []) if e["opts"] != opts]
-        entries.append({"opts": opts, "title": title, "created": time.time(),
-                        "files": [{"path": f["path"], "sync": f["sync"]} for f in files]})
+        entries.append({"opts": opts, "title": title, "created": time.time(), "remote": remote,
+                        "files": [{"path": f["path"], "sync": f["sync"], "fetched": None} for f in files]})
         idx[video_key(url)] = entries[-10:]
         INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+
+
+def mark_fetched(path: Path) -> None:
+    """The user started downloading this file through its link: start the 24 h deletion clock."""
+    with _index_lock:
+        idx = _load_index()
+        changed = False
+        for entries in idx.values():
+            for e in entries:
+                for f in e["files"]:
+                    if Path(f["path"]) == path and not f.get("fetched"):
+                        f["fetched"] = time.time()
+                        changed = True
+        if changed:
+            INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+
+
+def cleanup_downloads(now: float | None = None) -> list[str]:
+    """Retention for files made for remote users:
+      - not downloaded yet → kept (up to download_unfetched_max_days, so forgotten files don't pile up)
+      - downloaded through its link → deleted download_keep_hours_after_fetch (24 h) later
+    Local users' files (stdio / same computer) are their own saves and are never touched."""
+    now = now or time.time()
+    keep_after = float(CFG.get("download_keep_hours_after_fetch", 24)) * 3600
+    max_unfetched = float(CFG.get("download_unfetched_max_days", 7)) * 86400
+    removed: list[str] = []
+    with _index_lock:
+        idx = _load_index()
+        for key in list(idx):
+            kept_entries = []
+            for e in idx[key]:
+                if e.get("remote", True):
+                    for f in e["files"]:
+                        p = Path(f["path"])
+                        fetched = f.get("fetched")
+                        expired = (fetched and now - fetched > keep_after) or \
+                                  (not fetched and now - e.get("created", now) > max_unfetched)
+                        if expired and p.exists():
+                            try:
+                                p.unlink()
+                                removed.append(p.name)
+                            except OSError as err:
+                                log.warning("couldn't delete %s: %s", p, err)
+                if any(Path(f["path"]).exists() for f in e["files"]):
+                    kept_entries.append(e)
+            if kept_entries:
+                idx[key] = kept_entries
+            else:
+                idx.pop(key)
+        INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+    return removed
 
 
 def previous_downloads(url: str) -> list[dict]:
@@ -300,8 +365,8 @@ def audio_from_copy(src: Path, title: str, o: dict, outdir: Path) -> Path:
 # ---------------------------------------------------------------- jobs
 
 class DownloadJob:
-    def __init__(self, url: str, opts: dict, key: str):
-        self.url, self.opts, self.key = url, opts, key
+    def __init__(self, url: str, opts: dict, key: str, remote: bool = True):
+        self.url, self.opts, self.key, self.remote = url, opts, key, remote
         self.started, self.finished = time.time(), None
         self.stage = "queued"
         self.progress = ""
@@ -331,7 +396,7 @@ class DownloadJob:
         rep = sync_report(path)
         self.files.append({"path": str(path), "size": path.stat().st_size, "sync": rep, "link": make_link(path)})
         self.log.append(note)
-        remember(self.url, self.opts, self.files, self.title)
+        remember(self.url, self.opts, self.files, self.title, self.remote)
         health.record("download_file", True, f"{self.title[:60]} (reused)")
         self.stage = "done"
 
@@ -342,6 +407,8 @@ class DownloadJob:
             if self.opts["mode"] == "audio_only" and not self.opts["format_id"] and CFG.get("reuse_analysis_copy", True):
                 cached = analysis_copy(self.url)
                 if cached and sync_report(cached[0])["has_audio"]:
+                    import jobs
+                    jobs.touch(video_key(self.url))  # using the analysis copy counts as a use
                     self.title = cached[1]
                     self.stage = "extracting audio from the analyzed copy"
                     out = audio_from_copy(cached[0], self.title, self.opts, self.dir)
@@ -388,7 +455,7 @@ class DownloadJob:
             if both:
                 self.log.append(("✓" if ok else "⚠") + " Audio/video sync verified" +
                                 ("" if ok else " (see warnings)"))
-            remember(self.url, self.opts, self.files, self.title)
+            remember(self.url, self.opts, self.files, self.title, self.remote)
             health.record("download_file", True, f"{self.title[:60]}")
             self.stage = "done"
         except media.StageError as e:
@@ -419,7 +486,7 @@ def job_key(url: str, opts: dict) -> str:
     return hashlib.sha1((url.strip() + json.dumps(opts, sort_keys=True)).encode()).hexdigest()[:16]
 
 
-def get_job(url: str, opts: dict, before_new=None) -> DownloadJob:
+def get_job(url: str, opts: dict, before_new=None, remote: bool = True) -> DownloadJob:
     key = job_key(url, opts)
     with _lock:
         j = _jobs.get(key)
@@ -431,7 +498,7 @@ def get_job(url: str, opts: dict, before_new=None) -> DownloadJob:
         # Same video + same options downloaded before (even before a restart) and still on disk: reuse.
         for e in previous_downloads(url):
             if e["opts"] == opts:
-                j = DownloadJob(url, opts, key)
+                j = DownloadJob(url, opts, key, remote)
                 j.title = e["title"]
                 when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["created"]))
                 for f in e["files"]:
@@ -444,7 +511,7 @@ def get_job(url: str, opts: dict, before_new=None) -> DownloadJob:
                 return j
         if before_new:
             before_new()
-        j = DownloadJob(url, opts, key)
+        j = DownloadJob(url, opts, key, remote)
         _jobs[key] = j
     threading.Thread(target=j.run, name=f"dl-{key}", daemon=True).start()
     return j
@@ -464,7 +531,7 @@ def file_lines(j: DownloadJob, base_url: str | None) -> list[str]:
         out.append(f"   saved at: {p}")
         if base_url:
             from urllib.parse import quote
-            out.append(f"   download link (expires in {CFG.get('download_link_hours', 24)} h): "
+            out.append(f"   download link (kept until you download it, max {CFG.get('download_unfetched_max_days', 7)} days; deleted {CFG.get('download_keep_hours_after_fetch', 24)} h after download): "
                        f"{base_url}/dl/{f['link']}/{quote(p.name)}")
         if s["has_video"] and s["has_audio"]:
             out.append(f"   A/V sync: {'OK' if s['ok'] else 'NOT fully in sync'} "

@@ -356,6 +356,78 @@ def test_cloud_delivery_explains_missing_setup(monkeypatch):
         delivery.cloud_upload(Path("x.mp4"))
 
 
+def _age(path: Path, hours: float) -> None:
+    t = time.time() - hours * 3600
+    os.utime(path, (t, t))
+
+
+def test_analysis_data_expires_24h_after_last_use():
+    import os as _os  # noqa: F401  (os is used by _age)
+
+    old = config.CACHE_DIR / "u_old_unused"
+    recent = config.CACHE_DIR / "u_recent"
+    followed_up = config.CACHE_DIR / "u_followed_up"
+    for d in (old, recent, followed_up):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "video.mp4").write_bytes(b"x")
+        (d / ".last_used").touch()
+    _age(old / ".last_used", 25)
+    _age(recent / ".last_used", 23)
+    _age(followed_up / ".last_used", 30)
+    jobs.touch("u_followed_up")  # a follow-up question just now restarts the 24 h clock
+    removed = jobs.prune_cache()
+    assert "u_old_unused" in removed and not old.exists()
+    assert recent.exists() and followed_up.exists()
+
+
+def test_download_retention_rules(tmp_path, monkeypatch):
+    import downloads
+
+    monkeypatch.setattr(downloads, "INDEX", tmp_path / "index.json")
+    now = time.time()
+
+    def mk(name):
+        p = tmp_path / name
+        p.write_bytes(b"x")
+        return p
+
+    fetched_old = mk("fetched_25h_ago.mp4")
+    fetched_new = mk("fetched_1h_ago.mp4")
+    waiting = mk("not_downloaded_yet.mp4")
+    forgotten = mk("never_downloaded_8_days.mp4")
+    local = mk("local_users_own_file.mp4")
+    idx = {
+        "a": [{"opts": {}, "title": "a", "created": now - 26 * 3600, "remote": True,
+               "files": [{"path": str(fetched_old), "sync": {}, "fetched": now - 25 * 3600}]}],
+        "b": [{"opts": {}, "title": "b", "created": now - 2 * 3600, "remote": True,
+               "files": [{"path": str(fetched_new), "sync": {}, "fetched": now - 3600}]}],
+        "c": [{"opts": {}, "title": "c", "created": now - 3 * 86400, "remote": True,
+               "files": [{"path": str(waiting), "sync": {}, "fetched": None}]}],
+        "d": [{"opts": {}, "title": "d", "created": now - 8 * 86400, "remote": True,
+               "files": [{"path": str(forgotten), "sync": {}, "fetched": None}]}],
+        "e": [{"opts": {}, "title": "e", "created": now - 30 * 86400, "remote": False,
+               "files": [{"path": str(local), "sync": {}, "fetched": now - 29 * 86400}]}],
+    }
+    downloads.INDEX.write_text(json.dumps(idx), encoding="utf-8")
+    removed = downloads.cleanup_downloads(now)
+    assert sorted(removed) == ["fetched_25h_ago.mp4", "never_downloaded_8_days.mp4"]
+    assert fetched_new.exists() and waiting.exists() and local.exists()
+    assert set(json.loads(downloads.INDEX.read_text())) == {"b", "c", "e"}  # deleted entries forgotten
+
+
+def test_first_download_starts_the_clock(tmp_path, monkeypatch):
+    import downloads
+
+    monkeypatch.setattr(downloads, "INDEX", tmp_path / "index.json")
+    f = tmp_path / "v.mp4"
+    f.write_bytes(b"x")
+    downloads.remember("https://www.youtube.com/watch?v=CLOCKtest01", {"q": 1},
+                       [{"path": str(f), "sync": {}}], "t", remote=True)
+    downloads.mark_fetched(f)
+    e = json.loads(downloads.INDEX.read_text())["yt_CLOCKtest01"][0]
+    assert e["remote"] is True and abs(e["files"][0]["fetched"] - time.time()) < 5
+
+
 def test_ytdlp_is_only_called_from_the_shared_engine():
     """analyze_video and download_video must share one page reader and one file fetcher."""
     calls = {}
@@ -481,5 +553,9 @@ def test_download_links_expire(tmp_path, monkeypatch):
     lid = downloads.make_link(f)
     assert downloads.resolve_link(lid) == f
     assert downloads.resolve_link("not-a-real-id") is None
-    monkeypatch.setitem(config.CFG, "download_link_hours", -1)
+    f.unlink()  # file cleaned up → its link stops working
+    assert downloads.resolve_link(lid) is None
+    f.write_bytes(b"x")
+    monkeypatch.setitem(config.CFG, "download_unfetched_max_days", -1)  # past the maximum lifetime
+    monkeypatch.setitem(config.CFG, "download_keep_hours_after_fetch", 0)
     assert downloads.resolve_link(downloads.make_link(f)) is None

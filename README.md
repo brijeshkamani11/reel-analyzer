@@ -230,6 +230,19 @@ or *"what qualities are available?"*.
 | `cloud` | Upload to your Google Drive / OneDrive / Dropbox with [rclone](https://rclone.org), then a share link | 🚀 from anywhere | One-time: install rclone, `rclone config`, set `cloud_remote` (e.g. `"gdrive:Reel Analyzer"`) |
 | `server` / `auto` | `/dl/...` link through your tunnel (`auto` also adds a tested direct link when one exists) | OK | Limited by your home upload speed |
 
+**Automatic cleanup (retention).** A cleanup job runs every 30 minutes:
+
+| Data | Deleted when |
+|---|---|
+| Analysis data (video copy, frames, transcript) | **24 h after its last use**. Follow-up questions, `look_closer` and audio reuse restart the clock |
+| Downloads made for remote users (phone, claude.ai) | Kept **until you start downloading** through the link (max 7 days), then **24 h after the download** |
+| Cloud copies (Drive, etc.) | 24 h after upload |
+| Download links | When their file is deleted |
+| Downloads for local users (Claude Code or Desktop on the same computer) | **Never**: they're your own saved files |
+
+Change these with `cache_hours`, `download_keep_hours_after_fetch`, `download_unfetched_max_days`,
+`cloud_keep_hours` and `cleanup_interval_minutes`.
+
 **Setting up `cloud` with Google Drive:**
 1. Install rclone (`winget install Rclone.Rclone` / `brew install rclone`).
 2. Run `rclone --config ~/.reel-analyzer/rclone.conf config create gdrive drive scope drive.file`.
