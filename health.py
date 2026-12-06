@@ -135,7 +135,8 @@ def cookie_status() -> dict:
     if not path:
         if CFG.get("cookies_browser"):
             return {"ok": True, "source": f"browser:{CFG['cookies_browser']}"}
-        return {"ok": False, "problem": "No Instagram cookies configured (cookies_file is empty)."}
+        return {"ok": False, "not_configured": True,
+                "problem": "Instagram sign-in isn't set up (no cookies_file); Instagram Reels will fail, YouTube is fine."}
     p = Path(path)
     if not p.exists():
         return {"ok": False, "problem": f"Cookies file not found: {p}"}
@@ -178,10 +179,12 @@ def ytdlp_status() -> dict:
     return out
 
 
-def proactive_warnings() -> list[str]:
+def proactive_warnings(url: str = "") -> list[str]:
+    """Things the user should act on. Missing Instagram sign-in only matters for Instagram links."""
     warns = []
     c = cookie_status()
-    if not c.get("ok"):
+    relevant = "instagram.com" in url or not url or not c.get("not_configured")
+    if not c.get("ok") and relevant:
         warns.append(f"Instagram: {c.get('problem')}")
     elif c.get("warning"):
         warns.append(c["warning"])

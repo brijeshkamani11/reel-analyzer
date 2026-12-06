@@ -1,10 +1,16 @@
-"""Settings, paths and small helpers shared by all modules."""
+"""Settings, paths and small helpers shared by all modules.
+
+Settings come from (later wins): built-in defaults → <data dir>/config.json → environment
+variables named REEL_<SETTING> (e.g. REEL_PORT=8080, REEL_HOST=0.0.0.0, REEL_TOKEN=...).
+The data dir is ~/.reel-analyzer, or REEL_ANALYZER_HOME.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
 import os
+import platform
 import secrets
 import shutil
 from pathlib import Path
@@ -12,24 +18,31 @@ from pathlib import Path
 log = logging.getLogger("reel-analyzer")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-HOME = Path(os.environ.get("REEL_ANALYZER_HOME", Path.home() / ".reel-analyzer"))
+IS_WINDOWS = os.name == "nt"
+IS_MAC = platform.system() == "Darwin"
+EXE = ".exe" if IS_WINDOWS else ""
+
+HOME = Path(os.environ.get("REEL_ANALYZER_HOME", Path.home() / ".reel-analyzer")).expanduser()
 CONFIG_PATH = HOME / "config.json"
 CACHE_DIR = HOME / "cache"
 STATE_PATH = HOME / "health.json"
 
 DEFAULT_CONFIG = {
+    "host": "127.0.0.1",  # 0.0.0.0 inside Docker / on a server behind HTTPS
     "port": 8765,
-    # "gpu" = whisper.cpp + Vulkan (AMD/NVIDIA/Intel GPUs), falls back to "cpu" if it fails.
-    "engine": "gpu",
-    "whispercpp_exe": str(Path.home() / ".reel-analyzer/whisper.cpp/build/bin/Release/whisper-cli.exe"),
-    "gpu_model": str(Path.home() / ".reel-analyzer/models/ggml-large-v3-turbo-q5_0.bin"),
-    "gpu_device": 1,  # 0 = integrated Radeon, 1 = RX 6500M on this laptop
-    "gpu_beam_size": 3,  # 3 = accurate Hindi; 1 skips speech
-    "gpu_no_fallback": True,  # -nf: 49 s Hindi reel in ~14 s instead of 30-55 s
+    "public_url": "",  # e.g. https://reels.example.com (Cloudflare Tunnel / VPS); diagnose() probes it
+    "rate_limit_per_hour": 60,  # max analyze/look_closer calls per hour over HTTP (0 = unlimited)
+    # "auto" = GPU (whisper.cpp) if installed, else CPU; "gpu" = try GPU, fall back to CPU; "cpu" = CPU only
+    "engine": "auto",
+    "whispercpp_exe": "",  # empty = auto-detect (see find_whispercpp)
+    "gpu_model": "",  # empty = <data dir>/models/ggml-large-v3-turbo-q5_0.bin
+    "gpu_device": 0,  # which GPU whisper.cpp uses; install.py picks the discrete one
+    "gpu_beam_size": 3,  # 3 = accurate (Hindi tested); 1 is faster but skipped speech in tests
+    "gpu_no_fallback": True,  # -nf: no temperature retries; same accuracy, ~4x faster in tests
     "gpu_timeout_factor": 2.0,  # kill whisper.cpp after duration x this (min 120 s), then use CPU
-    # CPU engine (fallback): faster-whisper
-    "whisper_model": "small",
-    "cpu_threads": 6,
+    # CPU engine (also the fallback): faster-whisper
+    "whisper_model": "small",  # tiny | base | small | medium | large-v3-turbo (slow on CPU)
+    "cpu_threads": max(1, (os.cpu_count() or 2) // 2),
     "max_duration_seconds": 3600,  # refuse videos longer than this
     "max_frames": 32,  # hard cap; the default is automatic (16 reels, 20 <=10 min, 24 longer)
     "frame_long_side_px": 768,
@@ -49,23 +62,68 @@ DEFAULT_CONFIG = {
 }
 
 
+def _coerce(value: str, like):
+    if isinstance(like, bool):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(like, int):
+        return int(value)
+    if isinstance(like, float):
+        return float(value)
+    return value
+
+
+def env_overrides() -> dict:
+    out = {}
+    for key, default in list(DEFAULT_CONFIG.items()) + [("token", "")]:
+        v = os.environ.get(f"REEL_{key.upper()}")
+        if v is not None and v.strip() != "":  # empty (e.g. REEL_TOKEN= in compose) means "not set"
+            out[key] = _coerce(v, default)
+    return out
+
+
 def load_config() -> dict:
     HOME.mkdir(parents=True, exist_ok=True)
-    cfg = dict(DEFAULT_CONFIG)
+    file_cfg: dict = {}
     if CONFIG_PATH.exists():
-        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
+        file_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
     for obsolete in ("default_frames", "scene_threshold", "max_gap_seconds", "duplicate_threshold"):
-        cfg.pop(obsolete, None)
-    if not cfg.get("token"):
-        cfg["token"] = secrets.token_urlsafe(32)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    return cfg
+        file_cfg.pop(obsolete, None)
+    env = env_overrides()
+    if not file_cfg.get("token") and not env.get("token"):
+        file_cfg["token"] = secrets.token_urlsafe(32)  # first run: create the secret
+    # Save file values + any new defaults, but never env-only values (they may be secrets).
+    CONFIG_PATH.write_text(json.dumps({**DEFAULT_CONFIG, **file_cfg}, indent=2), encoding="utf-8")
+    return {**DEFAULT_CONFIG, **file_cfg, **env}
+
+
+def save_settings(**changes) -> None:
+    """Persist settings to config.json (used by install.py)."""
+    current = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {}
+    current.update(changes)
+    CONFIG_PATH.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    CFG.update(changes)
 
 
 CFG = load_config()
 FFMPEG = shutil.which("ffmpeg")
-FFPROBE = shutil.which("ffprobe") or (FFMPEG and str(Path(FFMPEG).with_name("ffprobe.exe")))
+FFPROBE = shutil.which("ffprobe") or (FFMPEG and str(Path(FFMPEG).with_name("ffprobe" + EXE)))
 NODE = shutil.which("node")
+
+
+def find_whispercpp() -> str:
+    """whisper.cpp CLI: configured path, else the usual build/download locations, else PATH."""
+    if CFG.get("whispercpp_exe"):
+        return CFG["whispercpp_exe"]
+    root = HOME / "whisper.cpp"
+    for cand in (root / "build/bin/Release" / f"whisper-cli{EXE}", root / "build/bin" / f"whisper-cli{EXE}",
+                 root / "bin" / f"whisper-cli{EXE}", root / f"whisper-cli{EXE}"):
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("whisper-cli") or ""
+
+
+def gpu_model_path() -> str:
+    return CFG.get("gpu_model") or str(HOME / "models" / "ggml-large-v3-turbo-q5_0.bin")
 
 
 def fmt_ts(sec: float) -> str:

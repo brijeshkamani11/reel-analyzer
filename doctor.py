@@ -19,9 +19,15 @@ from pathlib import Path
 import health
 import jobs
 import media
-from config import CFG, FFMPEG, FFPROBE, HOME, NODE
+from config import CFG, FFMPEG, FFPROBE, HOME, NODE, find_whispercpp, gpu_model_path
 
-TAILSCALE = Path(r"C:\Program Files\Tailscale\tailscale.exe")
+
+def _tailscale() -> Path | None:
+    for cand in (shutil.which("tailscale"), r"C:\Program Files\Tailscale\tailscale.exe",
+                 "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
+        if cand and Path(cand).exists():
+            return Path(cand)
+    return None
 YT_TEST = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"  # long-lived public video
 
 
@@ -92,9 +98,13 @@ def check_ytdlp():
 
 def check_cookies():
     c = health.cookie_status()
+    if c.get("not_configured"):
+        return _r("Instagram sign-in (cookies)", "WARN", "not set up yet",
+                  "Instagram Reels need a signed-in session; YouTube works without it.",
+                  "python install.py --cookies <cookies.txt>  (Docker: REEL_COOKIES_FILE) — see README → Instagram sign-in.")
     if not c.get("ok"):
         return _r("Instagram sign-in (cookies)", "FAIL", c.get("problem", ""), health.WHY["auth"],
-                  "Re-export instagram_cookies.txt (see README step 2), then maintenance(action='restart_server').")
+                  "Re-export instagram_cookies.txt (README → Instagram sign-in), then maintenance(action='restart_server').")
     d = (f"session valid for {c.get('session_expires_in_days')} more days; "
          f"file exported {c.get('exported_days_ago')} days ago")
     if c.get("warning"):
@@ -129,12 +139,13 @@ def check_instagram():
 
 
 def check_gpu():
-    if CFG.get("engine") != "gpu":
+    if CFG.get("engine") == "cpu":
         return _r("GPU transcription", "WARN", "disabled in config (engine = cpu)", "", "")
     if not media.gpu_available():
-        return _r("GPU transcription", "FAIL", "whisper-cli.exe or the model file is missing",
-                  "Without it, speech uses the slower, less accurate CPU engine.",
-                  "Rebuild whisper.cpp (README → GPU engine).")
+        state = "FAIL" if CFG.get("engine") == "gpu" else "WARN"
+        return _r("GPU transcription", state, "whisper.cpp or its model is not installed (CPU engine in use)",
+                  "The CPU engine works but is slower and less accurate for non-English speech.",
+                  "Run: python install.py   (it detects your GPU and sets this up)")
     wav = HOME / "selftest_1s.wav"
     if not wav.exists():
         _run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1",
@@ -143,18 +154,20 @@ def check_gpu():
     try:
         with media._gpu_lock:
             # no -np here: the device lines it would hide are how we confirm Vulkan is used
-            r = _run([CFG["whispercpp_exe"], "-m", CFG["gpu_model"], "-f", str(wav), "-dev", str(CFG["gpu_device"]),
+            r = _run([find_whispercpp(), "-m", gpu_model_path(), "-f", str(wav), "-dev", str(CFG["gpu_device"]),
                       "-nt"], timeout=120)
     except subprocess.TimeoutExpired:
         return _r("GPU transcription", "FAIL", "self-test timed out after 120 s",
                   "The GPU or its driver is stuck.", "Restart the PC; update the AMD driver if it repeats.")
-    dev = re.search(rf"ggml_vulkan: {CFG['gpu_device']} = ([^|]+)", r.stderr)
-    using = "using Vulkan" in r.stderr
-    if r.returncode != 0 or not using:
-        return _r("GPU transcription", "FAIL", f"exit {r.returncode}; Vulkan {'on' if using else 'NOT used'}",
-                  "Speech will fall back to the CPU engine (slower, worse Hindi).",
-                  "Update the AMD graphics driver; check gpu_device in config.json (0 = integrated, 1 = RX 6500M).")
-    return _r("GPU transcription", "OK", f"{(dev.group(1).strip() if dev else 'Vulkan')} — self-test {time.time() - t:.1f}s")
+    backend = re.search(r"using (Vulkan|CUDA|Metal|BLAS|SYCL)\d* backend", r.stderr)
+    dev = (re.search(rf"ggml_vulkan: {CFG['gpu_device']} = ([^|]+)", r.stderr)
+           or re.search(rf"Device {CFG['gpu_device']}: ([^,\n]+)", r.stderr))
+    if r.returncode != 0 or not backend:
+        return _r("GPU transcription", "FAIL", f"exit {r.returncode}; no GPU backend in use",
+                  "Speech will fall back to the CPU engine (slower, less accurate).",
+                  "Update the graphics driver; check gpu_device in config.json, or re-run python install.py.")
+    name = dev.group(1).strip() if dev else backend.group(1)
+    return _r("GPU transcription", "OK", f"{name} via {backend.group(1)} — self-test {time.time() - t:.1f}s")
 
 
 def check_cpu_engine():
@@ -165,34 +178,45 @@ def check_cpu_engine():
               "If the GPU fails, the first fallback will first download the model (~480 MB).", "")
 
 
+def _probe(name: str, base: str):
+    try:
+        urllib.request.urlopen(f"{base.rstrip('/')}/diagnose-probe", timeout=15)
+        code = 200
+    except urllib.error.HTTPError as e:
+        code = e.code
+    except Exception as e:
+        return _r(name, "FAIL", f"{base} is unreachable: {e}",
+                  "Claude (web/phone) can't reach the server.", "Check the tunnel/proxy and the server's internet.")
+    # wrong path on purpose: 404 proves the public address reaches this server without exposing the token
+    return _r(name, "OK" if code == 404 else "WARN", f"{base} → server answered ({code})")
+
+
 def check_public_access():
-    if not TAILSCALE.exists():
-        return _r("Public access (Tailscale Funnel)", "FAIL", "Tailscale not installed",
-                  "Claude reaches this PC only through the Funnel address.", "Install Tailscale (README step 3).")
+    name = "Public access (for claude.ai / phone)"
+    if CFG.get("public_url"):
+        return _probe(name, CFG["public_url"])
+    ts = _tailscale()
+    if not ts:
+        return _r(name, "WARN", "no public address configured (no Tailscale; public_url not set)",
+                  "Fine for Claude Code / Claude Desktop on this machine. claude.ai and the phone app need "
+                  "a public HTTPS address.", "See README → 'Claude app / claude.ai'.")
+    TAILSCALE = ts
+    name = "Public access (Tailscale Funnel)"
     try:
         st = json.loads(_run([str(TAILSCALE), "status", "--json"]).stdout)
         host = (st.get("Self", {}).get("DNSName") or "").rstrip(".")
         online = st.get("Self", {}).get("Online")
         funnel = _run([str(TAILSCALE), "funnel", "status"]).stdout
     except Exception as e:
-        return _r("Public access (Tailscale Funnel)", "FAIL", f"tailscale not responding: {e}",
-                  "Claude reaches this PC only through the Funnel address.", "Open Tailscale and make sure it's connected.")
+        return _r(name, "FAIL", f"tailscale not responding: {e}",
+                  "claude.ai / the phone reach this PC through the Funnel address.", "Open Tailscale and make sure it's connected.")
     if not online:
-        return _r("Public access (Tailscale Funnel)", "FAIL", "Tailscale is logged out or offline",
-                  "Claude can't reach this PC.", "Open Tailscale from the tray and log in.")
+        return _r(name, "FAIL", "Tailscale is logged out or offline",
+                  "claude.ai / the phone can't reach this PC.", "Open Tailscale and log in.")
     if "Funnel on" not in funnel or str(CFG["port"]) not in funnel:
-        return _r("Public access (Tailscale Funnel)", "FAIL", "Funnel is off",
-                  "Claude can't reach this PC.", f"Run: tailscale funnel --bg {CFG['port']}")
-    try:
-        urllib.request.urlopen(f"https://{host}/diagnose-probe", timeout=15)
-        code = 200
-    except urllib.error.HTTPError as e:
-        code = e.code
-    except Exception as e:
-        return _r("Public access (Tailscale Funnel)", "WARN", f"Funnel on at {host}, but the HTTPS probe failed: {e}",
-                  "The address may be unreachable from the internet.", "Check the PC's internet connection.")
-    ok = code == 404  # wrong path on purpose: 404 proves Funnel → server works without exposing the token
-    return _r("Public access (Tailscale Funnel)", "OK" if ok else "WARN", f"https://{host} → server answered ({code})")
+        return _r(name, "WARN", "Tailscale is installed but Funnel is off for this port",
+                  "Only matters for claude.ai / the phone app.", f"Run: tailscale funnel --bg {CFG['port']}")
+    return _probe(name, f"https://{host}")
 
 
 # ---------------------------------------------------------------- run all

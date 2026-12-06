@@ -1,0 +1,20 @@
+# docker compose up -d --build
+# Data (config.json with the token, cookies, cache, logs) is kept in ./data on the host.
+# Put an HTTPS reverse proxy or tunnel (Caddy, nginx, Cloudflare Tunnel, Tailscale Funnel) in
+# front of port 8765 before adding it to claude.ai.
+services:
+  reel-analyzer:
+    build: .
+    image: reel-analyzer:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"   # only reachable from this host; your proxy/tunnel publishes it
+    volumes:
+      - ./data:/data
+    environment:
+      REEL_TOKEN: ${REEL_TOKEN:-}             # empty = generate one into ./data/config.json
+      REEL_PUBLIC_URL: ${REEL_PUBLIC_URL:-}   # e.g. https://reels.example.com (diagnose checks it)
+      REEL_WHISPER_MODEL: ${REEL_WHISPER_MODEL:-small}
+      REEL_RATE_LIMIT_PER_HOUR: ${REEL_RATE_LIMIT_PER_HOUR:-60}
+      # Instagram sign-in: put instagram_cookies.txt in ./data and uncomment:
+      # REEL_COOKIES_FILE: /data/instagram_cookies.txt

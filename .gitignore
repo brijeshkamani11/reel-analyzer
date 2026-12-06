@@ -19,3 +19,6 @@ models/
 *.wav
 *.jpg
 *.npy
+
+# Docker data volume
+data/

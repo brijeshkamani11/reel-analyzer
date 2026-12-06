@@ -1,221 +1,248 @@
 # Reel Analyzer: let Claude "watch" Instagram Reels and YouTube videos
 
-Share a reel from Instagram to the Claude app → Claude calls this connector (a remote MCP server
-running on your own PC) → it downloads the video, transcribes the speech on your GPU
-(whisper.cpp + Vulkan, CPU fallback) and picks a frame at every visual change → Claude gets a
-time-synced timeline (each frame next to the speech heard during it) and explains the video.
-Follow-ups can zoom into any moment, and every step reports what happened and how to fix failures.
+An [MCP](https://modelcontextprotocol.io) server that gives Claude eyes and ears for short videos.
+You share an Instagram Reel or a YouTube video/Short link → it downloads the video, transcribes the
+speech (GPU whisper.cpp, CPU fallback) and picks a frame at every visual change. Claude then gets a
+**time-synced timeline**: each frame next to the speech heard while it was on screen.
 
-**Features:** Instagram Reels and YouTube videos/Shorts · accurate Hindi and other languages
-(large-v3-turbo) · scene and transition-aware frames · 24 h cache · background jobs that never hit
-the chat timeout · error types with fixes · live `diagnose` of every dependency · self-restarting
-server.
+```
+━━ Frame 4/16 · on screen 0:06.8–0:10.8 · picture changed · image at 0:07.6
+🗣 [0:07.2–0:09.5] 17 साल का एक ओडिनरी लड़का
+🗣 [0:09.5–0:11.0] जिसे ट्रेडिंग में इंट्रेस्ट तो है
+[frame image: "RAJU · 17 SAAL" title card]
+```
 
-**Built and tested on:** Windows 11, AMD Ryzen 5 5600H + Radeon RX 6500M (4 GB), Python 3.12,
-mcp 2.3, yt-dlp 2026.12. Paths and the GPU device number in `config.json` will differ on other machines.
+**Features**
+- Instagram Reels/posts and YouTube videos/Shorts; YouTube captions are used when available
+- Accurate multilingual speech (large-v3-turbo; Hindi tested) on NVIDIA, AMD, Intel or Apple GPUs,
+  with automatic CPU fallback
+- Frames chosen at hard cuts **and** gradual transitions or pans, never blurred mid-transition
+- `look_closer` zooms into any moment; results are cached for 24 h, so follow-ups are instant
+- Long videos never hit the chat timeout: partial results first, then "call again"
+- Every result has a process log; every failure says **what happened, why, what was tried and
+  how to fix it**; `diagnose` live-checks every dependency
+- Runs locally (Claude Code / Claude Desktop), behind a tunnel (claude.ai and the Claude phone app)
+  or in Docker on a server
 
 > Only download videos you have the right to use. Downloading from Instagram with your account
-> is against Instagram's terms; keep it to personal, low-volume use.
+> breaks Instagram's terms; keep it to personal, low-volume use.
 
-```
-Phone (Claude app) ──> Anthropic ──> https://<your-pc>.ts.net/<secret>/mcp ──> this server on your PC
-                                        (Tailscale Funnel)                       yt-dlp + ffmpeg + whisper
-```
+---
 
-## What's where
+## Quick start
 
-| Item | Location |
-|---|---|
-| Server code | `server.py` (MCP tools), `jobs.py` (background jobs + cache), `media.py` (download, transcription, frames), `health.py` (error classification + health record), `config.py`, `start.ps1` (supervisor) |
-| Video cache (24 h, max 3 GB) | `%USERPROFILE%\.reel-analyzer\cache\` |
-| Health record | `%USERPROFILE%\.reel-analyzer\health.json` |
-| Python environment | `%USERPROFILE%\.reel-analyzer\venv` |
-| Whisper model (~480 MB) | `%USERPROFILE%\.reel-analyzer\models` |
-| Settings + secret token | `%USERPROFILE%\.reel-analyzer\config.json` |
+Requirements: [uv](https://docs.astral.sh/uv/), [ffmpeg](https://ffmpeg.org), Python 3.10+ to run
+the installer (uv provides 3.12 for the server). [Node.js](https://nodejs.org) is recommended
+(YouTube uses a JavaScript challenge).
 
-The token in `config.json` is the only thing protecting the server. Don't share the full URL.
-To revoke access, delete the `token` line and restart the server; a new one is generated.
-
-## 1. Run the server
-
-```powershell
-.\start.ps1
+```bash
+git clone https://github.com/brijeshkamani11/reel-analyzer.git
+cd reel-analyzer
+python install.py
 ```
 
-It listens on `http://127.0.0.1:8765/<token>/mcp`, local only. The tunnel makes it public.
+The installer:
+- checks the prerequisites and prints the exact install command for anything missing,
+- installs the Python packages,
+- detects your GPU and sets up the speech engine for it:
+  - **NVIDIA on Windows:** downloads whisper.cpp's official CUDA build
+  - **AMD/Intel (Vulkan), NVIDIA on Linux (CUDA), Apple Silicon (Metal):** builds whisper.cpp
+  - **no GPU:** CPU engine
+- downloads the model, picks your discrete GPU and runs a self-test,
+- writes the config and **prints ready-to-paste setup for each Claude client** below.
 
-## 2. Instagram sign-in (cookies)
+Options: `--cpu` (CPU only), `--yes` (don't ask before downloads),
+`--cookies <file>` (add Instagram sign-in).
 
-Instagram refuses anonymous downloads, so the server needs your Instagram session.
+If the GPU build can't be done (missing compiler/SDK), it says what to install and uses the CPU
+engine, so everything still works.
 
-**Option A: Firefox (easiest).** Sign in to instagram.com in Firefox once, then set in `config.json`:
-`"cookies_browser": "firefox"`.
+---
 
-**Option B: cookies.txt file.** In Chrome/Edge, install a "Get cookies.txt LOCALLY"-type
-extension, open instagram.com while signed in, export, save as
-`%USERPROFILE%\.reel-analyzer\instagram_cookies.txt`, then set:
-`"cookies_file": "C:\\Users\\<you>\\.reel-analyzer\\instagram_cookies.txt"`.
-Re-export if Instagram starts failing again (sessions expire after some weeks).
+## Connect it to Claude
 
-Reading cookies straight from Chrome/Edge (`"cookies_browser": "chrome"`) usually fails on Windows
-because of Chrome's cookie encryption, so use A or B.
-
-Tip: use a secondary Instagram account if you'll analyze lots of reels.
-
-Restart the server after changing `config.json`.
-
-## 3. Public HTTPS address (Tailscale Funnel)
-
-```powershell
-winget install Tailscale.Tailscale
+### A) Claude Code (same computer)
+```bash
+claude mcp add reel-analyzer -- uv --directory /path/to/reel-analyzer run python server.py --stdio
 ```
-1. Open Tailscale from the Start menu and sign in (free personal plan).
-2. In a terminal run:
-   ```powershell
-   tailscale funnel --bg 8765
-   ```
-   The first time it prints a link to enable HTTPS + Funnel for your tailnet. Open it, approve,
-   and run the command again. It prints your address, e.g. `https://victus.tail1234.ts.net`.
-3. Get the secret path:
-   ```powershell
-   .\start.ps1 -ShowUrl
-   ```
-   Your connector URL = Tailscale address + that path, e.g.
-   `https://victus.tail1234.ts.net/AbC...xyz/mcp`
+On Windows add `-e UV_PROJECT_ENVIRONMENT="%USERPROFILE%\.reel-analyzer\venv"` after `reel-analyzer`
+(`install.py` prints the exact command for you).
 
-`--bg` keeps Funnel running across restarts until you run `tailscale funnel --https=443 off`.
+### B) Claude Desktop (same computer)
+Add to `claude_desktop_config.json` (Settings → Developer → Edit Config), then restart Desktop:
+```json
+{
+  "mcpServers": {
+    "reel-analyzer": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/reel-analyzer", "run", "python", "server.py", "--stdio"]
+    }
+  }
+}
+```
+On Windows, also add `"env": {"UV_PROJECT_ENVIRONMENT": "C:\\Users\\<you>\\.reel-analyzer\\venv"}`
+(again, `install.py` prints it).
 
-## 4. Add it to Claude (once)
+### C) claude.ai and the Claude phone app (from anywhere)
+These connect from Anthropic's servers, so the server needs a **public HTTPS address**:
 
-1. On a computer, open claude.ai → **Settings → Connectors → Add custom connector**.
-2. Name: `Reel Analyzer`; URL: your connector URL from step 3. No OAuth needed.
-3. On your phone, in a chat, check the connector is switched on in the tools menu.
+1. Run the server and keep it running:
+   `.\start.ps1` (Windows) or `./start.sh` (macOS/Linux). Both restart it if it crashes.
+2. Give it a public address. Pick one:
+   - **Tailscale Funnel (easiest, free):** install Tailscale, sign in, then
+     `tailscale funnel --bg 8765` → `https://<machine>.<tailnet>.ts.net`
+   - **Cloudflare Tunnel:** `cloudflared tunnel --url http://127.0.0.1:8765`, or a named tunnel on
+     your own domain
+   - **A server with a domain:** Docker (D) behind Caddy/nginx with HTTPS
+3. claude.ai → **Settings → Connectors → Add custom connector** → URL:
+   `https://<public-host>/<token>/mcp`. Get the token with `python server.py --print-token`.
+   The URL is a secret, so don't share it.
+4. On the phone: in Instagram open a reel → **Share → Claude** → "analyze this reel".
 
-## 5. Use it
+Clients that can send headers can use `https://<public-host>/mcp` with
+`Authorization: Bearer <token>` instead of putting the token in the URL.
 
-Instagram → reel → **Share** → **Claude** → add a line like
-"analyze this reel: hook, what's shown, what's said, why it works" → send.
+Set `public_url` in `config.json` (or `REEL_PUBLIC_URL`) so `diagnose` checks the address from outside.
 
-Long YouTube videos without captions take longer (about 1–3 min for 10 min). Reels and
-Shorts take ~15–40 s. Claude may time out on very long videos.
+### D) Docker / hosted server (CPU)
+```bash
+git clone https://github.com/brijeshkamani11/reel-analyzer.git && cd reel-analyzer
+docker compose up -d --build
+docker compose exec reel-analyzer python server.py --print-token
+```
+- It listens on `127.0.0.1:8765` of the host. Put an HTTPS reverse proxy or tunnel in front (see C).
+- Data (config, cookies, cache, logs) lives in `./data`.
+- Health check: `GET /healthz`.
+- For Instagram: put `instagram_cookies.txt` in `./data` and set `REEL_COOKIES_FILE` in
+  `docker-compose.yml`.
+- The image is CPU-only (faster-whisper `small`; set `REEL_WHISPER_MODEL=medium` for better accuracy
+  at roughly 3× the time). For GPU speed, run natively with `install.py`.
+- ⚠️ **Instagram often blocks cloud and datacenter IP addresses**, even with valid cookies. YouTube
+  works better, but may ask for a bot check. A home PC is the most reliable host for Instagram.
+
+---
+
+## Instagram sign-in (cookies)
+
+Instagram refuses anonymous downloads, so the server needs a signed-in session:
+
+1. In Chrome/Edge/Firefox, install a "Get cookies.txt LOCALLY"-type extension. Use a local-only
+   one; some cookie extensions upload your data.
+2. Open instagram.com while signed in → export → save the file.
+3. Run `python install.py --cookies <that file>`. It copies the file into the data folder and
+   updates the config. Restart the server.
+
+`status`/`diagnose` show when the session expires and warn 3 days before. Use a secondary account
+if you analyze many reels. Alternative: `"cookies_browser": "firefox"` reads Firefox's cookies
+directly. Chrome/Edge direct reading usually fails on Windows because of cookie encryption.
+
+---
 
 ## Tools Claude gets
 
 | Tool | What it does |
 |---|---|
-| `analyze_video(url, frames=0, prefer_captions=True)` | Time-synced timeline: a frame per visual change, plus the speech heard during it |
-| `look_closer(url, start, end, frames=8)` | Up to 16 frames at 1024 px plus the exact speech for any time range. For follow-ups ("what flashes at 0:39?") and small on-screen text |
-| `status(check_url="")` | Quick summary: engines, cookie expiry, yt-dlp age, cache, last ok/error per stage, recent errors with fixes, optional live check of a link |
-| `diagnose()` | Full live check (~5 s) of everything it depends on: server crashes, ffmpeg/ffprobe, Node, disk, yt-dlp, Instagram cookies, **live Instagram test**, **live YouTube test**, **GPU self-test** (confirms RX 6500M via Vulkan), CPU fallback model, **public access via Tailscale Funnel**. Each is ✅/⚠️/❌ with why it matters and the fix |
-| `maintenance(action)` | `update_ytdlp` (then auto-restart), `clear_cache`, `restart_server`. Claude is told to ask you first |
-
-Follow-up questions in the same chat use the result already in the conversation. `look_closer` and
-repeat calls reuse the cached video, so they take well under a second.
+| `analyze_video(url, frames=0, prefer_captions=True)` | Time-synced timeline: a frame per visual change and the speech heard during it. `frames=0` = automatic (16 for reels, 20 up to 10 min, 24 longer; max 32) |
+| `look_closer(url, start, end, frames=8)` | Up to 16 sharper (1024 px) frames plus the exact speech for any time range: "what flashes at 0:39?", small on-screen text |
+| `status(check_url="")` | Quick health summary: engines, cookie expiry, yt-dlp age, cache, last ok/error of each stage, recent errors with fixes |
+| `diagnose()` | Live check of every dependency (~5 s): server crashes, ffmpeg, Node, disk, yt-dlp, cookies, **live Instagram test**, **live YouTube test**, **GPU self-test**, CPU fallback, **public address**. Each ✅/⚠️/❌ with why it matters and the fix |
+| `maintenance(action)` | `update_ytdlp` (then auto-restart), `clear_cache`, `restart_server`. Claude is told to ask first |
 
 ## Keeping you informed
 
-Every result has a **"What happened (process log)"** section, e.g.
-
+Every result starts with a process log:
 ```
 ✓ Read the Instagram page (with your Instagram cookies) (1.0s) — 'Video by …', 0:49
 ✓ Downloaded the video (2.2s) — 3.8 MB
 ✓ Visuals: tracked picture changes (1.8s) — 17 changes found
 ↺ Speech: transcribed with faster-whisper CPU small (27.4s) — GPU failed so the CPU engine was used
 ```
-
-(✓ ok, ↺ fallback used, ✗ failed). It's followed by **⚠ Warnings / fallbacks** that Claude is told
-to mention. Work still running → "⏳ Still working — nothing has failed", the steps so far and when to
-ask again. Every failure states: **what happened · why · steps so far · what was tried
+(✓ ok · ↺ fallback used · ✗ failed), followed by **⚠ Warnings / fallbacks** that Claude mentions.
+While work is still running: "⏳ Still working — nothing has failed", the steps so far, and when
+to ask again. Every failure lists **what happened · why · steps so far · what was tried
 automatically · temporary or not · how to fix**.
 
 ## Failures, retries and self-healing
 
-- **Time budget:** a call waits at most `tool_time_budget_seconds` (100). Work continues in the
-  background. Claude gets what's ready (e.g. frames with "speech pending") and is told to call
-  again; the next call picks up from the cache. Long videos never hit Claude's tool timeout.
-- **Download:** one quick retry for network blips. If an auth error occurs, it tries once without
-  cookies (public posts). If a format fails, it tries 2 fallback formats.
-- **Error types**, each with a plain-language fix: `auth` (re-export cookies), `rate_limited`
-  (wait 10 min), `bot_check`, `unavailable` (private/deleted/wrong link), `extractor_broken`
-  (→ `maintenance(update_ytdlp)`), `network`, `too_long`, `bad_url`. Rate limits and bot checks get a
-  cooldown, so retries don't make the block worse.
-- **Transcription:** GPU fails or exceeds its timeout (2× video length) → automatically uses the CPU
-  engine and says so. YouTube captions fail → Whisper.
-- **Visuals:** change detection fails → evenly spaced frames, with a warning.
-- **Proactive warnings** on every result: cookies expiring within 3 days, yt-dlp older than 45 days.
-- **Crash recovery:** `start.ps1` restarts the server if it exits unexpectedly, with backoff
-  (5 s … 5 min). Exit code 3 = planned restart.
+- **Time budget:** a call waits at most `tool_time_budget_seconds` (100). The rest continues in the
+  background, and the next call picks it up from the cache.
+- **Download:** one quick retry for network blips. If sign-in is rejected, one try without cookies
+  (public posts). Then up to two fallback video formats.
+- **Error types with fixes:**
+  - `auth` (re-export cookies)
+  - `rate_limited` (wait; cooldown applied)
+  - `bot_check`
+  - `unavailable` (private, deleted or wrong link)
+  - `extractor_broken` (→ `maintenance(update_ytdlp)`)
+  - `network`, `too_long`, `bad_url`
+- **Speech:** if the GPU engine fails or times out, the CPU engine takes over. If YouTube captions
+  fail, speech recognition is used.
+- **Visuals:** if change detection fails, frames are evenly spaced instead, with a warning.
+- **Crash recovery:** `start.ps1`/`start.sh` restart the server with backoff. Exit code 3 =
+  planned restart.
+- **Rate limit (HTTP only):** at most `rate_limit_per_hour` new videos per hour (60). Cached results
+  and follow-ups don't count.
 
-## Start automatically at login
+---
 
-**Already set up:** a Task Scheduler task named **Reel Analyzer** runs `start.ps1` hidden at
-login (restarts up to 3 times if it crashes). Output goes to
-`%USERPROFILE%\.reel-analyzer\server.log`. Tailscale Funnel (`--bg`) also survives reboots.
+## Settings
 
-| Action | Command |
-|---|---|
-| Restart after changing `config.json` | `Stop-ScheduledTask 'Reel Analyzer'; Start-ScheduledTask 'Reel Analyzer'` |
-| Check it's listening | `Get-NetTCPConnection -LocalPort 8765 -State Listen` |
-| See the log | `Get-Content $env:USERPROFILE\.reel-analyzer\server.log -Tail 30` |
-| Remove auto-start | `Unregister-ScheduledTask 'Reel Analyzer' -Confirm:$false` |
+Settings come from (later wins): defaults → `~/.reel-analyzer/config.json` → environment variables
+`REEL_<NAME>` (e.g. `REEL_PORT=9000`). Set `REEL_ANALYZER_HOME` to move the data folder.
 
-If you move this folder, re-create the task (its path points at this `start.ps1`).
-
-Laptop power settings: plugged in → Sleep **Never**; lid close → **Do nothing**.
-
-## Settings (`config.json`)
-
-| Key | Default | Meaning |
+| Setting | Default | Meaning |
 |---|---|---|
-| `engine` | `gpu` | `gpu` = whisper.cpp on the RX 6500M (falls back to CPU automatically if it fails); `cpu` = faster-whisper only |
-| `gpu_device` | `1` | Vulkan device: `0` = integrated Radeon, `1` = RX 6500M |
-| `gpu_beam_size` | `3` | `1` was faster but skipped whole sentences of Hindi |
-| `gpu_no_fallback` | `true` | Skips temperature retries: same accuracy, ~4x faster |
-| `whisper_model` | `small` | CPU fallback model |
-| `max_frames` | `32` | Hard cap. Default is automatic: 16 (≤90 s), 20 (≤10 min), 24 (longer) |
-| `change_threshold` | `14` | New frame when the picture drifts this much from the last frame (0–255). Lower = more frames |
-| `cut_threshold` | `20` | A jump this big between samples is labelled a hard cut |
-| `fill_gap_seconds` | `12` | An unchanged picture longer than this still gets an extra frame |
-| `sample_fps` | `4` | Thumbnails per second used to track picture changes |
-| `cpu_threads` | `6` | Your Ryzen 5 5600H has 6 cores |
-| `default_frames` / `max_frames` | `8` / `16` | Stills sent to Claude |
-| `max_duration_seconds` | `1800` | Refuse longer videos |
-| `port` | `8765` | Must match the `tailscale funnel` port |
+| `host` / `port` | `127.0.0.1` / `8765` | HTTP bind address (`0.0.0.0` in Docker) |
+| `token` | generated | Secret for `/<token>/mcp` or `Authorization: Bearer` |
+| `public_url` | — | Your public HTTPS address; `diagnose` probes it |
+| `engine` | `auto` | `auto` = GPU if installed else CPU · `gpu` = try GPU then CPU · `cpu` |
+| `whispercpp_exe` / `gpu_model` | auto | Paths to whisper.cpp's `whisper-cli` and the ggml model |
+| `gpu_device` | `0` (installer picks) | GPU index; the installer prefers the discrete GPU |
+| `gpu_beam_size` | `3` | `1` was faster but skipped speech in tests |
+| `gpu_no_fallback` | `true` | No temperature retries: same accuracy, ~4× faster in tests |
+| `whisper_model` | `small` | CPU engine model: tiny · base · small · medium · large-v3-turbo |
+| `cpu_threads` | half your cores | CPU engine threads |
+| `max_duration_seconds` | `3600` | Refuse longer videos |
+| `max_frames` | `32` | Frame cap (default count is automatic) |
+| `change_threshold` / `cut_threshold` | `14` / `20` | Visual change sensitivity (lower = more frames) |
+| `fill_gap_seconds` | `12` | Extra frame if the picture doesn't change for this long |
+| `tool_time_budget_seconds` | `100` | Max wait per call before returning a partial result |
+| `cache_hours` / `cache_max_gb` | `24` / `3` | Cache lifetime and size |
+| `rate_limit_per_hour` | `60` | New videos per hour over HTTP (0 = unlimited) |
+| `cookies_file` / `cookies_browser` | — | Instagram sign-in |
 
-## Measured on this laptop
+## Where it runs (honest status)
 
-| Test | Time |
+| Setup | Status |
 |---|---|
-| 49 s Hindi Instagram reel, GPU large-v3-turbo, end to end via the public URL | **22 s** |
-| Same reel, CPU faster-whisper small (partly garbled) | 85 s |
-| 3:33 YouTube video, using YouTube's captions | 16 s |
+| Windows 11 + AMD RX 6500M (Vulkan), claude.ai and phone via Tailscale | ✅ Used daily by the author: Hindi reel in ~18 s |
+| Windows, Linux, macOS: offline tests + stdio + HTTP auth | ✅ GitHub Actions on every push |
+| Docker (CPU) | ✅ Builds and passes a health check in CI and locally |
+| Claude Code / Claude Desktop via `--stdio` | ✅ Protocol tested (tools list over stdio) |
+| NVIDIA on Windows (official CUDA build), Linux CUDA/Vulkan builds, Apple Metal | ⚠️ Installer paths written but **not yet tested on real hardware**. Please open an issue with the output |
+| Instagram from cloud or datacenter servers | ⚠️ Often blocked by Instagram; home connections work best |
 
-## How visuals are chosen and synced
+## Development
 
-1. The video is sampled as 32×32 grayscale thumbnails, 4 per second.
-2. A frame is kept whenever the picture has drifted `change_threshold` from the last kept frame.
-   This catches hard cuts and the gradual transitions, pans and pop-ins of animated or
-   motion-graphics reels, which frame-to-frame cut detection misses. Each still is taken at the
-   steadiest moment just after the change, so it isn't blurred mid-transition.
-3. Busy videos raise the threshold until the frames fit the limit, so only the biggest changes remain.
-4. The result is one timeline. Each block gives a frame's on-screen time span, every line of speech
-   spoken during it (each line once), then the frame. Shots with no speech are marked
-   "visuals/music only".
+```bash
+uv sync           # includes pytest
+uv run pytest -q  # offline tests: no network or GPU needed
+```
+Code layout:
+- `server.py`: MCP tools and HTTP/stdio entry point
+- `jobs.py`: background jobs and cache
+- `media.py`: download, speech, frames
+- `health.py`: error types and health record
+- `doctor.py`: `diagnose`
+- `config.py`: settings
+- `install.py`: setup
+- `start.ps1` / `start.sh`: supervisors
 
-## GPU engine (whisper.cpp + Vulkan)
-
-Built from source because whisper.cpp ships Windows GPU builds for NVIDIA only:
-
-- Source: `%USERPROFILE%\.reel-analyzer\whisper.cpp` (v1.9.6), binary in `build\bin\Release\whisper-cli.exe`
-- Model: `%USERPROFILE%\.reel-analyzer\models\ggml-large-v3-turbo-q5_0.bin` (547 MB)
-- Needs: VS 2019 Build Tools, CMake, Vulkan SDK (`C:\VulkanSDK\1.4.363.0`)
-
-Rebuild (e.g. after updating whisper.cpp):
-
+### Rebuilding whisper.cpp manually (Windows + AMD/Intel example)
 ```powershell
-$env:VULKAN_SDK = "C:\VulkanSDK\1.4.363.0"; $env:PATH = "C:\VulkanSDK\1.4.363.0\Bin;C:\Program Files\CMake\bin;" + $env:PATH
+$env:VULKAN_SDK = "C:\VulkanSDK\<version>"; $env:PATH = "$env:VULKAN_SDK\Bin;C:\Program Files\CMake\bin;" + $env:PATH
 cd $env:USERPROFILE\.reel-analyzer\whisper.cpp
-cmake -S . -B build -G "Visual Studio 16 2019" -A x64 -DGGML_VULKAN=ON -DWHISPER_SDL2=OFF -DBUILD_SHARED_LIBS=OFF
+cmake -S . -B build -DGGML_VULKAN=ON -DWHISPER_SDL2=OFF -DBUILD_SHARED_LIBS=OFF
 cmake --build build --config Release -j 12 --target whisper-cli
 ```
 

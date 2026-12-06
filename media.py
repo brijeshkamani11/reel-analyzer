@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 import yt_dlp
 
 import health
-from config import CFG, FFMPEG, FFPROBE, HOME, NODE, fmt_ts, log
+from config import CFG, FFMPEG, FFPROBE, HOME, NODE, find_whispercpp, fmt_ts, gpu_model_path, log
 
 Seg = tuple[float, float, str]  # (start s, end s, text)
 
@@ -254,8 +254,9 @@ def get_cpu_model():
 
 
 def gpu_available() -> bool:
-    return (CFG.get("engine") == "gpu" and Path(CFG["whispercpp_exe"]).is_file()
-            and Path(CFG["gpu_model"]).is_file())
+    exe = find_whispercpp()
+    return (CFG.get("engine") in ("gpu", "auto") and bool(exe) and Path(exe).is_file()
+            and Path(gpu_model_path()).is_file())
 
 
 def _wav(path: Path) -> Path:
@@ -271,7 +272,7 @@ def transcribe_gpu(path: Path, duration: float) -> tuple[list[Seg], str]:
     if wav.stat().st_size < 3300:  # header + < 0.1 s
         return [], "n/a (no audio track)"
     base = path.with_name("whisper")
-    cmd = [CFG["whispercpp_exe"], "-m", CFG["gpu_model"], "-f", str(wav), "-l", "auto",
+    cmd = [find_whispercpp(), "-m", gpu_model_path(), "-f", str(wav), "-l", "auto",
            "-t", str(CFG["cpu_threads"]), "-dev", str(CFG["gpu_device"]),
            "-bs", str(CFG["gpu_beam_size"]), "-mc", "0", "-np", "-oj", "-of", str(base)]
     if CFG.get("gpu_no_fallback", True):
@@ -324,7 +325,7 @@ def transcribe(path: Path, duration: float, notes: list[str]) -> tuple[list[Seg]
         try:
             segs, lang = transcribe_gpu(path, duration)
             health.record("transcribe_gpu", True)
-            return segs, lang, f"whisper.cpp GPU {Path(CFG['gpu_model']).stem}"
+            return segs, lang, f"whisper.cpp GPU {Path(gpu_model_path()).stem}"
         except Exception as e:
             kind = "timed out" if isinstance(e, subprocess.TimeoutExpired) else "failed"
             fix = ("Check the GPU driver; if it persists set engine to 'cpu' in config.json. "

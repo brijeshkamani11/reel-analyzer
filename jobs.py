@@ -210,7 +210,7 @@ class Job:
                               "used evenly spaced frames instead")
                 else:
                     self.step("Visuals: tracked picture changes", "ok", time.time() - t0,
-                              f"{self.n_changes} changes found")
+                              f"{self.n_changes} change{'s' if self.n_changes != 1 else ''} found")
             except Exception as e:
                 log.exception("visual pre-processing crashed")
                 self.step("Visuals", "failed", time.time() - t0, str(e)[:120])
@@ -233,7 +233,9 @@ _reg_lock = threading.Lock()
 _runner = ThreadPoolExecutor(max_workers=3, thread_name_prefix="job")
 
 
-def get_job(url: str, want_captions: bool = True) -> Job:
+def get_job(url: str, want_captions: bool = True, before_new=None) -> Job:
+    """before_new(): called only when real work (a new download) is about to start; it may raise
+    to refuse (e.g. rate limit). Cached and in-progress videos never trigger it."""
     key = video_key(url)
     with _reg_lock:
         job = _jobs.get(key)
@@ -251,6 +253,13 @@ def get_job(url: str, want_captions: bool = True) -> Job:
         if job.load_from_disk():
             _jobs[key] = job
             return job
+        if before_new:
+            try:
+                before_new()
+            except Exception:
+                if not any(job.dir.iterdir()):
+                    shutil.rmtree(job.dir, ignore_errors=True)
+                raise
         _jobs[key] = job
     prune_cache(keep=key)
     _runner.submit(job.run, want_captions)

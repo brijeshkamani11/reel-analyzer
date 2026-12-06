@@ -13,6 +13,8 @@ tool_time_budget_seconds and otherwise returns what's ready plus "call again" gu
 from __future__ import annotations
 
 import bisect
+import hmac
+import json
 import logging
 import os
 import subprocess
@@ -35,6 +37,26 @@ import media
 from config import CFG, CONFIG_PATH, FFMPEG, fmt_ts, fmt_ts_precise, log, parse_time
 
 STARTED = time.time()
+TRANSPORT = {"mode": "http"}
+_calls: list[float] = []
+_calls_lock = threading.Lock()
+
+
+def check_rate_limit() -> None:
+    """Cap expensive calls per hour in HTTP mode (protects a public server and the account)."""
+    limit = int(CFG.get("rate_limit_per_hour") or 0)
+    if TRANSPORT["mode"] != "http" or limit <= 0:
+        return
+    now = time.time()
+    with _calls_lock:
+        _calls[:] = [t for t in _calls if now - t < 3600]
+        if len(_calls) >= limit:
+            wait = int(3600 - (now - _calls[0]))
+            raise ToolError(failure_text("input", health.Failure(
+                "rate_limited", f"{limit} video requests were made in the last hour, which is this server's limit.",
+                f"Wait about {wait // 60 + 1} minutes, or raise rate_limit_per_hour in config.json.", True,
+                "The limit protects the server and the Instagram/YouTube account from being blocked.")))
+        _calls.append(now)
 STAGE_STEP = {"queued": 0, "reading the video page": 1, "downloading": 2,
               "transcribing speech + reading visuals": 3, "done": 4}
 
@@ -98,7 +120,7 @@ def header_lines(job: jobs.Job, extra: list[str]) -> list[str]:
         f"Upload date: {i.get('upload_date') or '-'}",
         f"Views/likes/comments: {i.get('view_count') or '-'} / {i.get('like_count') or '-'} / {i.get('comment_count') or '-'}",
     ]
-    warnings = list(dict.fromkeys(job.notes + health.proactive_warnings()))
+    warnings = list(dict.fromkeys(job.notes + health.proactive_warnings(job.url)))
     if job.transcript_error:
         f = job.transcript_error
         warnings.insert(0, f"Speech transcription failed ({f.kind}): {f.message[:200]} | Why: {f.why} | Fix: {f.fix}")
@@ -180,7 +202,7 @@ async def analyze_video(url: str, frames: int = 0, prefer_captions: bool = True,
         media.validate_url(url)
     except media.StageError as e:
         raise ToolError(failure_text("input", e.failure))
-    job = jobs.get_job(url, prefer_captions)
+    job = jobs.get_job(url, prefer_captions, before_new=check_rate_limit)
     reused = job.done and job.error is None
     await wait_until(job, lambda: job.done, deadline, ctx)
     if job.error:
@@ -246,7 +268,7 @@ async def look_closer(url: str, start: str, end: str, frames: int = 8, ctx: Cont
         raise ToolError(failure_text("input", e.failure))
     except Exception:
         raise ToolError("start/end must be seconds (e.g. 12.5) or m:ss (e.g. '0:12').")
-    job = jobs.get_job(url)
+    job = jobs.get_job(url, before_new=check_rate_limit)
     await wait_until(job, job.downloaded.is_set, deadline, ctx)
     if job.error:
         raise_job_error(job)
@@ -394,27 +416,84 @@ async def maintenance(action: str) -> str:
 
 # ================================================================ entry point
 
+class Gate:
+    """ASGI front door for HTTP mode.
+    /healthz                         → 200 {"ok": true} (no secrets; for Docker/monitoring)
+    /mcp + 'Authorization: Bearer T' → the MCP endpoint (for clients that support headers)
+    /<T>/mcp                         → the MCP endpoint (for claude.ai custom connectors: URL only)
+    anything else                    → 404 / 401"""
+
+    def __init__(self, app, token: str):
+        self.app, self.token = app, token
+
+    async def _reply(self, send, status: int, body: dict) -> None:
+        data = json.dumps(body).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(data)).encode())]})
+        await send({"type": "http.response.body", "body": data})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope["path"].rstrip("/") or "/"
+            if path == "/healthz":
+                return await self._reply(send, 200, {"ok": True, "uptime_s": int(time.time() - STARTED),
+                                                     "gpu": media.gpu_available()})
+            if path == "/mcp":
+                auth = dict(scope.get("headers") or []).get(b"authorization", b"").decode()
+                if not hmac.compare_digest(auth.encode(), f"Bearer {self.token}".encode()):
+                    return await self._reply(send, 401, {"error": "missing or wrong 'Authorization: Bearer <token>'"})
+                new = f"/{self.token}/mcp"
+                scope = dict(scope, path=new, raw_path=new.encode())
+        await self.app(scope, receive, send)
+
+
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    if not FFMPEG:
-        sys.exit("ffmpeg not found on PATH")
-    if "--print-url" in sys.argv:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Reel Analyzer MCP server")
+    ap.add_argument("--stdio", action="store_true",
+                    help="talk MCP over stdin/stdout (Claude Desktop / Claude Code local servers)")
+    ap.add_argument("--print-url", action="store_true", help="print the secret URL path and exit")
+    ap.add_argument("--print-token", action="store_true", help="print the bearer token and exit")
+    args = ap.parse_args()
+
+    # stdout is the protocol channel in stdio mode, so logs always go to stderr.
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.print_url:
         print(f"/{CFG['token']}/mcp")
         return
+    if args.print_token:
+        print(CFG["token"])
+        return
+    if not FFMPEG:
+        sys.exit("ffmpeg not found on PATH. Install it: Windows 'winget install Gyan.FFmpeg', "
+                 "macOS 'brew install ffmpeg', Debian/Ubuntu 'sudo apt install ffmpeg'.")
+    log.info("Data dir: %s", CONFIG_PATH.parent)
     log.info("Transcription engine: %s", "GPU (whisper.cpp)" if media.gpu_available() else "CPU (faster-whisper)")
     if not media.gpu_available():
         threading.Thread(target=media.get_cpu_model, daemon=True).start()
     jobs.prune_cache()
     for w in health.proactive_warnings():
         log.warning("ACTION NEEDED: %s", w)
+
+    if args.stdio:
+        TRANSPORT["mode"] = "stdio"
+        log.info("Serving MCP over stdio")
+        mcp.run("stdio")
+        return
+
+    TRANSPORT["mode"] = "http"
     app = mcp.streamable_http_app(
         streamable_http_path=f"/{CFG['token']}/mcp",
         stateless_http=True,
-        # The secret token in the path is the access control; Host header varies with the tunnel.
+        # Access control is the secret token (in the path or a Bearer header); the Host header
+        # varies with the tunnel/proxy, so DNS-rebinding host checks are off.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    log.info("Listening on http://127.0.0.1:%s/<token>/mcp", CFG["port"])
-    uvicorn.run(app, host="127.0.0.1", port=int(CFG["port"]), log_level="warning")
+    host, port = CFG["host"], int(CFG["port"])
+    log.info("Listening on http://%s:%s  (MCP: /<token>/mcp or /mcp + Bearer token; health: /healthz)", host, port)
+    uvicorn.run(Gate(app, CFG["token"]), host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":
