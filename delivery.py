@@ -243,10 +243,12 @@ def cloud_upload(path: Path, on_progress=None) -> str:
     from config import log
     # unique name in the cloud folder (never collides with / replaces an older upload)
     remote_name = f"{path.stem} [{hashlib.sha1(str(path).encode()).hexdigest()[:6]}]{path.suffix}"
-    proc = subprocess.Popen([*exe, "copyto", str(path), f"{dest}/{remote_name}", "--stats", "2s",
-                             "--stats-one-line", "-v"],
+    # --local-encoding None: rclone otherwise reads full-width characters common in video titles (｜ ： ？) as
+    # escapes for | : ? and can't find the file ("directory not found")
+    proc = subprocess.Popen([*exe, "copyto", "--local-encoding", "None", str(path), f"{dest}/{remote_name}",
+                             "--stats", "2s", "--stats-one-line", "-v"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                            text=True, errors="replace")
+                            text=True, encoding="utf-8", errors="replace")
     tail: list[str] = []
     retries: list[str] = []
     for line in proc.stderr:  # stream progress while uploading
@@ -267,10 +269,12 @@ def cloud_upload(path: Path, on_progress=None) -> str:
     path = path.with_name(remote_name)  # the link below refers to the uploaded name
     hours = int(CFG.get("download_link_hours", 24))
     r = subprocess.run([*exe, "link", f"{dest}/{path.name}", "--expire", f"{hours}h"],
-                       capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)
+                       capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                       errors="replace", timeout=120)
     if r.returncode:  # some backends (Google Drive) don't support --expire
         r = subprocess.run([*exe, "link", f"{dest}/{path.name}"],
-                           capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)
+                           capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                       errors="replace", timeout=120)
     if r.returncode or not r.stdout.strip():
         raise RuntimeError(f"Uploaded, but couldn't create a share link: {errors(r.stderr)}")
     return r.stdout.strip().splitlines()[-1]

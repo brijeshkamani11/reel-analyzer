@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Feedback, reviews and problem reports**: new `feedback` tool (submit, list, view, update, export) and a
+  *Send feedback or report a problem* prompt. Claude first understands and improves the report (clear title, summary,
+  expected vs actual, the link and tool involved, the user's own words kept), shows a draft and saves it only after
+  the user confirms. Saved on the server with statuses pending, in_review, acknowledged, planned, done, not_possible,
+  ignored and duplicate, with a history of every change
+- Reports get automatic context (version, OS, engine, recent errors) with secrets and home paths removed; similar
+  open reports are flagged before saving; `export` gives a pre-filled GitHub issue link the user submits themselves
+- Failure messages suggest a report when the problem looks like the connector's; `status` shows open reports
+- Fix: Drive uploads failed ("directory not found") for titles with full-width characters such as `｜`, common
+  on YouTube; rclone log lines are now decoded correctly
+- 59 offline tests
+
 ## v0.3.2 — 2026-12-06 · Follow-ups that work
 
 - **Follow-ups that work**: new `deliver(file_id|url, via)` sends an already-downloaded file as a Drive / server /

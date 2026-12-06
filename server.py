@@ -78,6 +78,9 @@ def failure_text(stage: str, f: health.Failure, extra: str = "", attempts: list[
     parts.append(f"How to fix: {f.fix}")
     if extra:
         parts.append(extra.strip())
+    if not f.retryable or f.kind in ("unknown", "extractor_broken"):
+        parts.append("If this looks like a connector problem (not the site or the user's setup), offer to report it: "
+                     "feedback(action='submit', kind='bug', ...) with the link and this error.")
     parts.append("(Explain this to the user in plain words: what happened, why, and the fix.)")
     return "\n".join(parts)
 
@@ -173,6 +176,8 @@ INTENT_MAP = """WHICH TOOL FOR WHAT (including follow-ups about a video handled 
 - delete it / keep it longer / stop the download / forget that video → manage(action, file_id|url)
 - always 720p / summaries in Hindi / prefer Drive → preferences(action='set', ...)
 - broken / slow / errors → status() then diagnose(); fixes via maintenance() with the user's OK
+- report a bug / feedback / idea / 'it should also…' / review or rate the connector → feedback(action='submit', kind, ...): draft first, confirm with the user, then confirmed=true
+- what happened to my report / my feedback / open issues → feedback(action='list') or feedback(action='view', id)
 Videos and files live on the user's own server: Claude's other connectors (Google Drive, Gmail, uploads)
 CANNOT access them, so use deliver(via='cloud') for Drive and never tell the user it's impossible."""
 
@@ -199,7 +204,8 @@ mcp = MCPServer(
         "'always…'/'from now on…'), status (quick health "
         "summary), diagnose (full live check of every dependency: Instagram, YouTube, GPU, CPU fallback, "
         "ffmpeg, Node, disk, cookies, Tailscale public access), maintenance (update_ytdlp / "
-        "clear_cache / restart_server).\n"
+        "clear_cache / restart_server), feedback (bug reports, ideas, reviews, saved on the server with a "
+        "status: understand and improve what the user means, draft it, confirm, then submit).\n"
         + INTENT_MAP + "\n"
         "FOLLOW-UPS: the conversation is ongoing. When the user refers to a video handled earlier ('give me "
         "a Drive link', 'the link is slow', 'send it again', 'now analyze it', 'just the audio', 'the one from "
@@ -959,6 +965,120 @@ async def preferences(action: str = "get", default_quality: str | None = None, d
     return "Current preferences:\n" + json.dumps(prefs.load(), indent=2, ensure_ascii=False)
 
 
+FEEDBACK_HOWTO = (
+    "HOW TO REPORT WELL (do this before confirmed=true):\n"
+    "1. Understand: restate in plain words what the user means. If they're angry or vague ('it's useless', "
+    "'Drive thing broke'), work out the real problem from the chat: which video, which request, what came back.\n"
+    "2. Improve: write a clear title (what + where, under 80 chars), a 1-2 sentence summary, and for bugs "
+    "expected vs actual; for ideas, what it should do and why it helps. Fill url/file_id/tool from the chat. "
+    "Put the user's original message in user_words unchanged.\n"
+    "3. Ask only for what's missing, in ONE short message (they may be on a phone).\n"
+    "4. Show the user the short draft and ask 'Send this?'. On yes, call again with the same fields and confirmed=true.\n"
+    "5. After saving, tell them the id (FB-…) and that they can ask 'what happened to my report?' any time."
+)
+
+
+@mcp.tool(
+    title="Feedback, reviews and problem reports",
+    description=(
+        "Let the user report a problem, suggest a feature or improvement, ask a question, or review/rate the "
+        "connector. Reports are saved on the user's server with a status that changes over time: pending, "
+        "in_review, acknowledged, planned, done, not_possible, ignored, duplicate. "
+        "action: submit (kind: bug | feature | improvement | review | question; without confirmed=true it only "
+        "returns a DRAFT plus what's missing, nothing is saved) | list (status: open/pending/done/…, kind) | "
+        "view (id) | update (id, status, note: change status, ONLY when the server's owner asks) | "
+        "export (id: a pre-filled GitHub issue link so the project's maintainers see it; only if the user wants). "
+        "Use for 'report this', 'this is a bug', 'it should also…', 'I wish it could…', 'feedback', 'rate it', "
+        "'what happened to my report?'. Before submitting, understand and improve the user's report: clear title, "
+        "summary, expected vs actual, the link/file involved, and confirm the draft with them."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
+)
+async def feedback(action: str = "submit", kind: str = "", title: str = "", summary: str = "",
+                   user_words: str = "", expected: str = "", actual: str = "", steps: str = "", url: str = "",
+                   file_id: str = "", tool: str = "", severity: str = "normal", rating: int = 0,
+                   confirmed: bool = False, id: str = "", status: str = "", note: str = "") -> str:
+    import feedback as fb
+
+    action = (action or "submit").strip().lower()
+    if action == "list":
+        try:
+            items = fb.list_items(status, kind.strip().lower())
+        except ValueError as e:
+            raise ToolError(f"❌ {e}")
+        c = fb.counts()
+        head = ("Feedback on this server: " + (", ".join(f"{v} {k}" for k, v in c.items()) or "none yet"))
+        body = [fb.render(i) for i in items[:30]] or ["- (no reports match)"]
+        return "\n".join([head, *body, "", "feedback(action='view', id='FB-…') shows one report with its history."])
+    if action in ("view", "update", "export"):
+        if not id:
+            raise ToolError(f"❌ {action} needs the report id (FB-0001). feedback(action='list') shows them.")
+        if action == "update":
+            if not (status or note):
+                raise ToolError("❌ update needs a status and/or a note. Statuses: " + ", ".join(fb.STATUSES))
+            try:
+                dup = note.strip().split()[0] if status and fb.normalize_status(status) == "duplicate" and \
+                    note.strip().upper().startswith("FB-") else ""
+                it = fb.update(id, status, note, duplicate_of=dup)
+            except ValueError as e:
+                raise ToolError(f"❌ {e}")
+            except KeyError:
+                raise ToolError(f"❌ No report {id}. feedback(action='list') shows them.")
+            return "Updated.\n" + fb.render(it, full=True)
+        it = fb.get(id)
+        if not it:
+            raise ToolError(f"❌ No report {id}. feedback(action='list') shows them.")
+        if action == "view":
+            return fb.render(it, full=True)
+        return ("Pre-filled GitHub issue for the project's maintainers (secrets and personal paths removed). Give "
+                "the user this link: opening it shows the issue for them to review and submit with their own "
+                f"GitHub account; nothing is sent automatically.\n{fb.issue_link(it)}")
+    if action != "submit":
+        raise ToolError("❌ action must be submit, list, view, update or export")
+
+    kind = (kind or "").strip().lower()
+    if kind not in fb.KINDS:
+        raise ToolError("❌ kind must be one of: " + "; ".join(f"{k} ({v})" for k, v in fb.KINDS.items()))
+    severity = (severity or "normal").strip().lower()
+    if severity not in fb.SEVERITIES:
+        severity = "normal"
+    rating = max(0, min(5, int(rating or 0)))
+    fields = dict(summary=summary, expected=expected, actual=actual, steps=steps, url=url, tool=tool, rating=rating)
+    gaps = fb.missing(kind, fields)
+    if not title.strip():
+        gaps.insert(0, "a short title (what + where)")
+    dupes = fb.similar(title, summary)
+
+    if not confirmed:
+        draft = {"id": "FB-(new)", "kind": kind, "title": title or "(title needed)", "summary": summary or "(needed)",
+                 "user_words": user_words, "expected": expected, "actual": actual, "steps": steps, "url": url,
+                 "file_id": file_id, "tool": tool, "severity": severity, "rating": rating, "status": "pending",
+                 "updated": time.time(), "history": [], "context": fb.auto_context(url)}
+        lines = ["📝 DRAFT report: nothing is saved yet.", fb.render(draft, full=True).split("\nHistory:")[0], ""]
+        if gaps:
+            lines += ["Still missing (ask the user in ONE short message):"] + [f"- {g}" for g in gaps] + [""]
+        if dupes:
+            lines += ["Similar open reports already exist; ask whether this is the same thing (then add a note with "
+                      "feedback(action='update', id=…, note=…) instead of a new report):"]
+            lines += [f"- {fb.render(d)}" for d in dupes[:3]] + [""]
+        lines += [FEEDBACK_HOWTO]
+        return "\n".join(lines)
+
+    if not title.strip() or len(summary.split()) < 3:
+        raise ToolError("❌ A report needs at least a title and a short summary. Draft it with the user first "
+                        "(call without confirmed=true to see what's missing).")
+    it = fb.add(kind, title, summary, user_words, expected, actual, steps, url, file_id, tool, severity, rating)
+    out = [f"✅ Saved as {it['id']} (status: pending, {fb.STATUSES['pending']}).", fb.render(it, full=True), ""]
+    if gaps:
+        out.append("Saved without: " + "; ".join(gaps) + ". The user can add details later; use "
+                   f"feedback(action='update', id='{it['id']}', note=…).")
+    out += [f"Tell the user the id {it['id']} and that they can ask 'what happened to my report?' any time "
+            f"(feedback(action='view', id='{it['id']}')).",
+            f"If they want the project's maintainers to see it too: feedback(action='export', id='{it['id']}') "
+            "gives a pre-filled GitHub issue link they can submit themselves."]
+    return "\n".join(out)
+
+
 # ================================================================ prompts (shortcuts in Claude's "+" / connector menu)
 
 @mcp.prompt(title="Analyze a video", description="Watch a video link and explain it (speech + visuals in sync)")
@@ -989,6 +1109,16 @@ def extract_audio(url: str, audio_format: str = "mp3", clip: str = "") -> str:
 def fix_the_connector() -> str:
     return ("Run diagnose on the reel-analyzer connector. Tell me in plain words what's OK, what's broken, why "
             "it matters and the exact fix. If a maintenance action would fix it, ask me before running it.")
+
+
+@mcp.prompt(title="Send feedback or report a problem",
+            description="Report a bug, suggest a feature, or review the video connector")
+def send_feedback(what: str = "") -> str:
+    return ((f"I want to give feedback on the reel-analyzer connector: {what}\n" if what else
+             "I want to give feedback on the reel-analyzer connector (a problem, an idea, or a review).\n")
+            + "Work out what I mean from this chat (which video, which request, what went wrong), improve it into "
+              "a clear report, ask me only for what's missing, show me the short draft, and after I say yes save "
+              "it with feedback(action='submit', confirmed=true). Tell me the report id.")
 
 
 @mcp.tool(
@@ -1028,6 +1158,12 @@ async def status(check_url: str = "") -> str:
                       f"captions: {'yes' if cap else 'no'}" + (f"; notes: {notes}" if notes else "")]
         except media.StageError as e:
             lines += ["", "Live check FAILED:", failure_text(e.stage, e.failure)]
+    import feedback as fb
+
+    c = fb.counts()
+    open_n = sum(v for k, v in c.items() if k in fb.OPEN)
+    lines += ["", f"Feedback reports: {open_n} open" + (f" ({', '.join(f'{v} {k}' for k, v in c.items())})" if c else "")
+              + " — feedback(action='list')"]
     warns = health.proactive_warnings()
     lines += ["", "Action needed: " + (" | ".join(warns) if warns else "none")]
     return "\n".join(lines)

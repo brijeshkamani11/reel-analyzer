@@ -218,8 +218,8 @@ def test_stdio_mode_lists_all_tools():
         async with Client(params, read_timeout_seconds=60) as c:
             return sorted(t.name for t in (await c.list_tools()).tools)
 
-    assert asyncio.run(go()) == ["analyze_video", "deliver", "diagnose", "download_video", "find_videos",
-                                 "get_transcript", "look_closer", "maintenance", "manage", "my_files",
+    assert asyncio.run(go()) == ["analyze_video", "deliver", "diagnose", "download_video", "feedback",
+                                 "find_videos", "get_transcript", "look_closer", "maintenance", "manage", "my_files",
                                  "preferences", "status", "transform"]
 
 
@@ -310,7 +310,8 @@ def test_intent_map_covers_common_followups():
     assert server.INTENT_MAP in server.mcp.instructions
     text = server.INTENT_MAP
     for phrase, tool in (("Google Drive link", "deliver"), ("WhatsApp", "transform"), ("screenshot", "transform"),
-                         ("subtitles", "get_transcript"), ("stop the download", "manage"), ("is it done", "my_files")):
+                         ("subtitles", "get_transcript"), ("stop the download", "manage"), ("is it done", "my_files"),
+                         ("report a bug", "feedback"), ("what happened to my report", "feedback")):
         line = next(l for l in text.splitlines() if phrase in l)
         assert tool in line, (phrase, line)
 
@@ -362,7 +363,8 @@ def test_instructions_tell_claude_files_live_on_the_server():
 
 def test_prompts_are_offered():
     names = sorted(p.name for p in server.mcp._prompt_manager.list_prompts())
-    assert names == ["analyze_a_video", "download_a_video", "extract_audio", "fix_the_connector"]
+    assert names == ["analyze_a_video", "download_a_video", "extract_audio", "fix_the_connector",
+                     "send_feedback"]
     text = server.analyze_a_video("https://youtu.be/x", focus="the hook")
     assert "analyze" in text.lower() and "the hook" in text
 
@@ -697,3 +699,75 @@ def test_download_links_expire(tmp_path, monkeypatch):
     monkeypatch.setitem(config.CFG, "download_unfetched_max_days", -1)  # past the maximum lifetime
     monkeypatch.setitem(config.CFG, "download_keep_hours_after_fetch", 0)
     assert downloads.resolve_link(downloads.make_link(f)) is None
+
+
+def test_feedback_draft_confirm_status_flow(tmp_path, monkeypatch):
+    """Report -> draft with questions -> confirmed save -> status changes with history -> export link."""
+    import asyncio
+    import urllib.parse
+
+    import feedback as fb
+
+    monkeypatch.setattr(fb, "PATH", tmp_path / "feedback.json")
+    monkeypatch.setitem(config.CFG, "token", "SECRETtoken123456")
+    fbk = server.feedback
+    draft = asyncio.run(fbk("submit", kind="bug", title="Drive link not given", summary="it broke"))
+    assert "DRAFT" in draft and "nothing is saved" in draft and "expected" in draft and not fb.list_items()
+    with pytest.raises(Exception, match="kind must be"):
+        asyncio.run(fbk("submit", kind="rant", title="x", summary="y"))
+
+    args = dict(kind="bug", title="Drive link request used Claude's Drive connector instead of deliver",
+                summary="After a YouTube download, asking for a Drive link made Claude say it can't upload the file.",
+                user_words="i said give me drive link and it failed, token SECRETtoken123456",
+                expected="A Drive link from deliver(via='cloud')", actual="Claude said the file is on the PC",
+                url="https://www.youtube.com/watch?v=dYPP2ScvTII", tool="deliver")
+    saved = asyncio.run(fbk("submit", confirmed=True, **args))
+    assert "Saved as FB-0001" in saved and "pending" in saved
+    item = fb.get("1")
+    assert item and "SECRETtoken" not in json.dumps(item) and item["context"]["version"] != "?"
+    assert item["context"]["site"] == "www.youtube.com"
+
+    again = asyncio.run(fbk("submit", kind="bug", title="Drive link request used Claude's Drive connector",
+                            summary="Asking for a Drive link made Claude say it can't upload the file."))
+    assert "Similar open reports" in again and "FB-0001" in again  # duplicate hint before saving
+
+    for st, expect in (("review", "in_review"), ("acknowledged", "acknowledged"), ("fixed", "done")):
+        assert expect in asyncio.run(fbk("update", id="FB-0001", status=st, note=f"moved to {st}"))
+    assert [h["status"] for h in fb.get("FB-0001")["history"]] == ["pending", "in_review", "acknowledged", "done"]
+    with pytest.raises(Exception, match="status must be"):
+        asyncio.run(fbk("update", id="FB-0001", status="maybe"))
+
+    asyncio.run(fbk("submit", confirmed=True, kind="review", title="Great for reels", summary="Works really well for my reels", rating=5))
+    listing = asyncio.run(fbk("list", status="open"))
+    assert "FB-0002" in listing and "FB-0001" not in listing.split("\n", 1)[1]
+    assert "★★★★★" in asyncio.run(fbk("view", id="FB-0002"))
+
+    link = asyncio.run(fbk("export", id="FB-0001")).splitlines()[-1]
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+    assert link.startswith(fb.REPO + "/issues/new?") and "SECRETtoken" not in link and "[bug]" in q["title"][0]
+    assert "feedback(action='list')" in asyncio.run(server.status())
+
+
+def test_cloud_upload_handles_fullwidth_title_characters(tmp_path, monkeypatch):
+    """Titles like '4K Ultra HD ｜ SAMSUNG' broke rclone ('directory not found') without --local-encoding None."""
+    import delivery
+
+    monkeypatch.setattr(delivery, "cloud_ready", lambda: (True, "gdrive:Test"))
+    calls = []
+
+    class FakeProc:
+        stderr = iter(["1 MiB / 1 MiB, 100%, 1 MiB/s, ETA 0s\n"])
+
+        def wait(self, timeout=None):
+            return 0
+
+    class Done:
+        returncode, stdout, stderr = 0, "https://drive.google.com/open?id=X\n", ""
+
+    monkeypatch.setattr(delivery.subprocess, "Popen", lambda args, **kw: calls.append((args, kw)) or FakeProc())
+    monkeypatch.setattr(delivery.subprocess, "run", lambda args, **kw: Done())
+    f = tmp_path / "4K Ultra HD \uff5c SAMSUNG Demo\u05c3 LED TV.mp4"
+    f.write_bytes(b"x")
+    assert delivery.cloud_upload(f).endswith("id=X")
+    args, kw = calls[0]
+    assert args[args.index("--local-encoding") + 1] == "None" and kw["encoding"] == "utf-8"

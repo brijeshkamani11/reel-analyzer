@@ -1,6 +1,6 @@
 ---
 name: reel-analyzer
-description: Watch, understand, download, edit and deliver videos from links via the Reel Analyzer connector (analyze_video, look_closer, get_transcript, find_videos, download_video, deliver, transform, my_files, manage, preferences, status, diagnose, maintenance). Use it whenever the user shares or mentions a video link (Instagram Reel, YouTube video/Short, Facebook, X, TikTok, Vimeo, any web page with a video, short links, .mp4/.m3u8 links), even a bare link shared from a phone app. Also when they ask to watch, summarize, transcribe, translate or break down a video (hook, script, on-screen text, a moment), to download, save, clip, compress or convert one (mp3, WhatsApp size, GIF, screenshot), and for follow-ups about a video from earlier in the chat (Drive link, slow or expired link, delete or keep it, is it done), or when the video connector is not working.
+description: Watch, understand, download, edit and deliver videos from links via the Reel Analyzer connector (analyze_video, look_closer, get_transcript, find_videos, download_video, deliver, transform, my_files, manage, preferences, status, diagnose, maintenance, feedback). Use it whenever the user shares or mentions a video link (Instagram Reel, YouTube video/Short, Facebook, X, TikTok, Vimeo, any web page with a video, short links, .mp4/.m3u8 links), even a bare link shared from a phone app. Also when they ask to watch, summarize, transcribe, translate or break down a video (hook, script, on-screen text, a moment), to download, save, clip, compress or convert one (mp3, WhatsApp size, GIF, screenshot), and for follow-ups about a video from earlier in the chat (Drive link, slow or expired link, delete or keep it, is it done), when the video connector is not working, or to report a problem, suggest an idea or review it.
 ---
 
 # Reel Analyzer
@@ -24,6 +24,7 @@ quality and format the user wants.
 | `preferences(action, ...)` | Remembering lasting choices ("always 720p", "summaries in Hindi") |
 | `status()` / `diagnose()` | Quick health summary / full live check of every dependency |
 | `maintenance(action)` | `update_ytdlp`, `clear_cache`, `restart_server`. Only with the user's OK |
+| `feedback(action, …)` | Bug reports, ideas, reviews: saved on the server with a status (see section 9) |
 
 ## 1. Work out what the user wants
 
@@ -57,6 +58,8 @@ or move them, so never reach for those, and never say a file "can't be uploaded"
 | "screenshot at 0:42", "make a GIF", "remove the sound", "720p version" | `transform(… action="frame"\|"gif"\|"mute"\|"resize")` |
 | "is it done?", "the video from before", unsure which | `my_files()`, then the matching call |
 | "delete it", "keep this one", "stop downloading" | `manage(action="delete"\|"keep"\|"cancel", …)` |
+| "report this", "this is a bug", "it should also…", "rate it" | `feedback(action="submit", …)`: draft and confirm first (section 9) |
+| "what happened to my report?" | `feedback(action="list")` / `feedback(action="view", id=…)` |
 
 Every tool result ends with a **Follow-ups** list of exact calls; prefer those. Long edits and uploads answer
 "⏳ … call again": call the same tool with the same arguments after the suggested wait.
@@ -181,3 +184,29 @@ don't run it silently.
 Only analyze or download videos the user can legitimately access. Downloads of other people's content are for
 personal use. DRM-protected videos, private or login-only content without the user's own sign-in, and still-live
 streams are refused by design: explain, don't work around. Don't offer bulk or mass downloading.
+
+## 9. Feedback, reviews and problem reports
+
+Users can report problems, suggest features or improvements, ask questions, or review the connector. Reports are
+saved on their server with a status: `pending` → `in_review` → `acknowledged` / `planned` → `done`, or
+`not_possible`, `ignored`, `duplicate`. Each change is kept in the report's history.
+
+Offer it when the user is unhappy with a result, asks for something the connector can't do yet, or a failure
+looks like a connector bug (failure messages say so). Don't push it after every hiccup.
+
+Before saving, **make the report good**. Users often write vague or angry messages ("it's useless", "Drive thing
+broke"):
+1. **Understand.** Work out the real problem from the chat: which video, which request, what came back.
+2. **Improve.** Write a clear title (what + where), a 1–2 sentence summary, expected vs actual (bugs) or what it
+   should do and why (ideas). Fill `url`, `file_id`, `tool` from the chat. Keep their original message in
+   `user_words`.
+3. **Draft.** Call `feedback(action="submit", …)` without `confirmed`: it returns the draft, what's missing and any
+   similar open report. Nothing is saved yet.
+4. **Ask once.** Ask only for what's missing, in one short message, and show the short draft: "Send this?"
+5. **Save.** On yes, call again with the same fields and `confirmed=true`. Tell them the id (FB-0003) and that they
+   can ask "what happened to my report?" any time.
+6. If a similar report is open, add a note to it (`action="update", id, note`) instead of a new one.
+
+Changing a status (`action="update", status=…`) is for the server's owner: do it only when they ask. To send a report
+to the project's maintainers, `action="export"` gives a pre-filled GitHub issue link (secrets removed) that the user
+opens and submits themselves; offer it, never assume.

@@ -48,6 +48,7 @@ video link with Claude, even from the phone app's **Share** button:
 | "delete it now" · "keep it longer" · "stop the download" · "forget that video" | `manage` |
 | "always 720p" · "summaries in Hindi" · "prefer Drive links" | `preferences` |
 | "it's not working" · errors · "is everything OK?" | `status`, `diagnose`, `maintenance` |
+| "report this bug" · "it should also…" · "here's my review" · "what happened to my report?" | `feedback` |
 
 Follow-ups reuse what's already on the server: nothing is downloaded twice, a Drive link is uploaded once and
 reused, and analysis stays cached while you keep asking.
@@ -62,8 +63,8 @@ Claude only knows what the connector tells it, so the connector tells it in thre
    compress, clip, transcript, delete…). Claude doesn't have to remember IDs or guess tool names.
 3. **The Claude skill** (`skills/reel-analyzer`, optional but recommended): when to act and when to ask, how
    your words map to options ("for WhatsApp" → compress to 16 MB, "song only" → mp3), progress etiquette,
-   a troubleshooting playbook and how long files are kept. Plus 4 **prompts** in the connector menu:
-   *Analyze a video*, *Download a video*, *Extract audio*, *Fix the video connector*.
+   a troubleshooting playbook and how long files are kept. Plus 5 **prompts** in the connector menu:
+   *Analyze a video*, *Download a video*, *Extract audio*, *Fix the video connector*, *Send feedback or report a problem*.
 
 ## How it works
 
@@ -183,6 +184,7 @@ docker compose exec reel-analyzer python server.py --print-token
 | `preferences(action, …)` | Saved defaults: quality, container, audio format, delivery, summary language, analysis focus, size to confirm |
 | `status()` / `diagnose()` | Quick summary / live check of every dependency (Instagram, YouTube, GPU, CPU fallback, cookies, disk, public address, cloud) with fixes |
 | `maintenance(action)` | `update_ytdlp` (then auto-restart) · `clear_cache` · `restart_server`; Claude asks first |
+| `feedback(action, …)` | `submit` (bug · feature · improvement · review · question; draft first, saved only when confirmed) · `list` · `view` · `update` (status, owner only) · `export` (pre-filled GitHub issue) |
 
 Long work (big downloads, transcription, uploads, edits) never hits Claude's tool timeout. Each call waits up
 to 100 s, then returns "⏳ still working: 45%…". The work continues in the background, and calling again
@@ -250,6 +252,36 @@ A cleanup job runs every 30 minutes:
 | Links | When their file is deleted |
 | Files for local users (Claude Code/Desktop on the same PC) | **Never**: they're your own saved files |
 | Anything you `manage(action='keep')` | After the number of days you chose |
+
+## Feedback, reviews and problem reports
+
+Tell Claude what went wrong, what you wish it could do, or what you think of it. Claude turns it into a proper
+report before anything is saved:
+
+1. It works out what you mean from the chat (which video, which request, what came back), even from a short or
+   frustrated message.
+2. It writes a clear title and summary, expected vs actual for bugs, and attaches the link and tool involved.
+   Your own words are kept alongside.
+3. It shows you the short draft, asks only for what's missing, and saves it after you say yes.
+
+Reports are stored on your server (`~/.reel-analyzer/feedback.json`) with automatic context (version, OS, engine,
+recent errors). Secrets (your token, private download links) and your home folder path are removed. Each report
+has a status, and every change is kept in its history:
+
+| Status | Meaning |
+|---|---|
+| `pending` | Received, not looked at yet |
+| `in_review` | Being looked at |
+| `acknowledged` | Confirmed as real/valid, not scheduled yet |
+| `planned` | Will be done |
+| `done` | Fixed or built |
+| `not_possible` | Can't be done (site limits, the law, the hardware) |
+| `ignored` | Won't be acted on |
+| `duplicate` | Same as another report |
+
+Ask "what happened to my report?" to see its status. As the server's owner, say "mark FB-0003 as done" to update
+one. To send a report to this project, ask Claude to export it: you get a pre-filled GitHub issue link to review
+and submit yourself. Nothing is sent anywhere automatically.
 
 ## Keeping you informed
 
