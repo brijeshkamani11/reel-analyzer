@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.2 — 2026-12-06 · Follow-ups that work
 
 - **Follow-ups that work**: new `deliver(file_id|url, via)` sends an already-downloaded file as a Drive / server /
   direct link without re-downloading (Drive link uploaded once, then reused); new `my_files()` lists what's on
@@ -14,6 +14,7 @@
 - Uploads and edits run as background tasks with live progress ("call again" pattern); Drive uploads get
   unique names, and rclone retries are logged
 - `my_files` shows work in progress; README rewritten around "what you can ask"
+- Tested live: a 10.5 min video compressed to 14.4 MB for a 16 MB target, then sent to Drive in 17 s
 - 57 offline tests
 
 ## v0.3.1 — 2026-12-06 · Faster delivery, Google Drive, automatic cleanup
