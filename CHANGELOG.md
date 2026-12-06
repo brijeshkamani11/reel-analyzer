@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased · Faster delivery
+## v0.3.1 — 2026-12-06 · Faster delivery, Google Drive, automatic cleanup
 
 - `download_video(delivery=…)`:
   - `direct`: the site's own file link, nothing stored on the server. Every direct link is **tested
