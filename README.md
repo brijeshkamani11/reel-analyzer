@@ -218,3 +218,7 @@ cd $env:USERPROFILE\.reel-analyzer\whisper.cpp
 cmake -S . -B build -G "Visual Studio 16 2019" -A x64 -DGGML_VULKAN=ON -DWHISPER_SDL2=OFF -DBUILD_SHARED_LIBS=OFF
 cmake --build build --config Release -j 12 --target whisper-cli
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

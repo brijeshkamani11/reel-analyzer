@@ -1,9 +1,10 @@
-[project]
+﻿[project]
 name = "reel-analyzer"
 version = "0.2.0"
 description = "MCP connector that lets Claude watch Instagram Reels and YouTube videos: GPU speech transcription plus time-synced visual timeline."
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
 dependencies = [
     "faster-whisper>=1.2.1",
     "mcp[cli]>=2.3.0",
