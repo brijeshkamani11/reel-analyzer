@@ -31,7 +31,11 @@ DEFAULT_CONFIG = {
     "host": "127.0.0.1",  # 0.0.0.0 inside Docker / on a server behind HTTPS
     "port": 8765,
     "public_url": "",  # e.g. https://reels.example.com (Cloudflare Tunnel / VPS); diagnose() probes it
-    "rate_limit_per_hour": 60,  # max analyze/look_closer calls per hour over HTTP (0 = unlimited)
+    "rate_limit_per_hour": 60,  # max NEW videos (analyze/download) per hour over HTTP (0 = unlimited)
+    "allow_private_networks": False,  # never fetch links that resolve to LAN/loopback/cloud-metadata IPs
+    "download_dir": "",  # empty = ~/Downloads/Reel Analyzer (or <data dir>/downloads in Docker)
+    "download_max_gb": 4.0,  # refuse single files larger than this
+    "download_link_hours": 24,  # lifetime of the /dl/... links given to remote users
     # "auto" = GPU (whisper.cpp) if installed, else CPU; "gpu" = try GPU, fall back to CPU; "cpu" = CPU only
     "engine": "auto",
     "whispercpp_exe": "",  # empty = auto-detect (see find_whispercpp)

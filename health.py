@@ -23,7 +23,7 @@ class Failure:
 
 
 WHY = {
-    "bad_url": "This connector only knows how to open Instagram and YouTube links.",
+    "bad_url": "Only web links (http/https) can be opened.",
     "too_long": "Very long videos take too long to process within a chat, so there is a length limit.",
     "bot_check": "YouTube sometimes suspects automated downloads from a home connection and asks for "
                  "a human check, usually after many requests in a short time.",
@@ -35,13 +35,30 @@ WHY = {
                         "understand the new version yet. This happens every few weeks; updates fix it.",
     "network": "The PC couldn't reach the site: its internet dropped, Wi-Fi is weak, or the site was slow.",
     "unknown": "Something unexpected went wrong that isn't one of the known problems.",
+    "blocked": "For safety the server only opens links on the public internet, so a shared link can't "
+               "reach devices on your home or cloud network.",
+    "no_video_found": "The page didn't contain a video that can be fetched without logging in: it may be "
+                      "loaded by a player that needs sign-in, or the page has no video.",
+    "drm": "The publisher encrypts the video (DRM), as streaming services do; decrypting it is not supported.",
+    "live": "A stream that is still live has no end, so it can't be downloaded as a complete file yet.",
+    "too_big": "The file is bigger than the configured download limit (download_max_gb).",
+    "forbidden": "The website answered '403 Forbidden': it blocks this kind of request (bot protection, "
+                 "login or region restriction).",
 }
 
 
 _RULES: list[tuple[str, str, str, bool]] = [
     # (regex on the error text, kind, fix, retryable)
-    (r"only instagram\.com, youtube\.com", "bad_url",
-     "Share an Instagram Reel/post or a YouTube video/Short link.", False),
+    (r"not a web link", "bad_url",
+     "Share a normal web link starting with http:// or https://.", False),
+    (r"private/local address|too many redirects", "blocked",
+     "Use a public web link (not a local/private network address).", False),
+    (r"\bdrm\b|skd://|unable to open key file|widevine|playready", "drm",
+     "It can't be downloaded with this tool; use the publisher's own app or offline feature.", False),
+    (r"is live|live event|premieres in|this live", "live",
+     "Wait until the stream ends, then use the replay link.", True),
+    (r"larger than max-filesize|max_filesize|file is larger", "too_big",
+     "Pick a lower quality, or raise download_max_gb in config.json.", False),
     (r"video is .* long; the limit", "too_long",
      "Use a shorter video, or raise max_duration_seconds in config.json.", False),
     (r"sign in to confirm you.?re not a bot|confirm you are not a robot", "bot_check",
@@ -60,6 +77,9 @@ _RULES: list[tuple[str, str, str, bool]] = [
     (r"http error 400|bad request", "unavailable",
      "The link looks wrong or the post was deleted. Copy it again (Share → Copy link) and retry; "
      "if every Instagram link gives this, call status() — cookies or yt-dlp may need attention.", False),
+    (r"http error 403|\b403\b.*forbidden|forbidden", "forbidden",
+     "The site refused the download. Open the link in a browser: if it needs a login, region or age "
+     "check it can't be fetched; otherwise try again later (some sites block bursts of requests).", True),
     (r"unsupported url|unable to extract|nsig|signature solving|no video formats|"
      r"unable to download (?:json|webpage)|extractorerror|requested format is not available", "extractor_broken",
      "The site probably changed and yt-dlp needs an update: call maintenance(action='update_ytdlp').", True),

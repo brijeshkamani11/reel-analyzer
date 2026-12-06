@@ -25,6 +25,9 @@ uv run python server.py --stdio   # or plain `server.py` for HTTP on 127.0.0.1:8
 | `server.py` | MCP tools, HTTP/stdio entry point, auth gate, rate limit |
 | `jobs.py` | Background job per video, 24 h cache, process log |
 | `media.py` | Download (with retries/fallbacks), transcription (GPU/CPU), visual change detection |
+| `urlsafe.py` | Redirect / short-link resolution; blocks private and local addresses (SSRF guard) |
+| `discover.py` | Finds videos at any link (yt-dlp + own page scan + impersonation); format summaries; DRM detection |
+| `downloads.py` | `download_video`: options → yt-dlp, A/V sync check and repair, expiring links |
 | `health.py` | Error classification (kind/why/fix), health record, proactive warnings |
 | `doctor.py` | `diagnose`: live checks of every dependency |
 | `config.py` | Defaults → config.json → `REEL_*` env vars |

@@ -37,10 +37,22 @@ def test_video_key_normalizes_link_forms(url, key):
     assert jobs.video_key(url) == key
 
 
-def test_validate_url_rejects_other_sites():
+@pytest.mark.parametrize("url,kind", [
+    ("http://127.0.0.1:8765/x", "blocked"),
+    ("http://192.168.1.1/video.mp4", "blocked"),
+    ("http://169.254.169.254/latest/meta-data/", "blocked"),  # cloud metadata endpoint
+    ("http://[::1]/x", "blocked"),
+    ("file:///etc/passwd", "bad_url"),
+    ("ftp://example.com/v.mp4", "bad_url"),
+])
+def test_validate_url_blocks_private_and_non_web_links(url, kind):
     with pytest.raises(media.StageError) as e:
-        media.validate_url("https://example.com/video.mp4")
-    assert e.value.failure.kind == "bad_url"
+        media.validate_url(url)
+    assert e.value.failure.kind == kind and e.value.failure.why
+
+
+def test_validate_url_accepts_known_sites_without_lookup():
+    assert media.validate_url(" https://www.instagram.com/reel/abc/ ") == "https://www.instagram.com/reel/abc/"
 
 
 @pytest.mark.parametrize("value,secs", [(12, 12.0), ("12.5", 12.5), ("0:12", 12.0), ("1:02:03", 3723.0)])
@@ -206,4 +218,124 @@ def test_stdio_mode_lists_all_tools():
         async with Client(params, read_timeout_seconds=60) as c:
             return sorted(t.name for t in (await c.list_tools()).tools)
 
-    assert asyncio.run(go()) == ["analyze_video", "diagnose", "look_closer", "maintenance", "status"]
+    assert asyncio.run(go()) == ["analyze_video", "diagnose", "download_video", "find_videos",
+                                 "look_closer", "maintenance", "status"]
+
+
+# ---------------------------------------------------------------- any-link video discovery + download
+
+PAGE = """<html><head>
+<meta property="og:video" content="https://cdn.example.com/og.mp4">
+<script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://cdn.example.com/ld.mp4"}</script>
+</head><body>
+<video src="/media/clip.webm"><source src="https://cdn.example.com/stream/master.m3u8" type="application/x-mpegURL"></video>
+<iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ"></iframe>
+<script>var cfg={"hls":"https:\\/\\/cdn.example.com\\/live\\/index.m3u8?token=1","x":1}</script>
+</body></html>"""
+
+
+def test_scan_html_finds_every_kind_of_video_reference():
+    import discover
+
+    urls = [u for u, _ in discover.scan_html(PAGE, "https://site.example.org/page")]
+    assert urls[0].endswith(".m3u8") or urls[0].endswith(".m3u8?token=1")  # streams ranked first
+    for expected in ("https://cdn.example.com/og.mp4", "https://cdn.example.com/ld.mp4",
+                     "https://site.example.org/media/clip.webm", "https://cdn.example.com/stream/master.m3u8",
+                     "https://www.youtube.com/embed/dQw4w9WgXcQ", "https://cdn.example.com/live/index.m3u8?token=1"):
+        assert expected in urls
+
+
+def test_resolve_follows_http_and_meta_refresh_redirects(monkeypatch):
+    import http.server
+    import threading
+
+    import urlsafe
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/short":
+                self.send_response(301)
+                self.send_header("Location", "/hop")
+                self.end_headers()
+            elif self.path == "/hop":
+                body = b'<html><meta http-equiv="refresh" content="0; url=/final"></html>'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.end_headers()
+                self.wfile.write(b"\0" * 10)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with pytest.raises(urlsafe.UnsafeURL):  # by default local addresses are refused
+            urlsafe.resolve(base + "/short")
+        monkeypatch.setitem(config.CFG, "allow_private_networks", True)
+        final, chain = urlsafe.resolve(base + "/short")
+        assert final == base + "/final" and len(chain) == 3
+    finally:
+        srv.shutdown()
+
+
+def test_download_options_map_to_ytdlp(tmp_path):
+    import downloads
+
+    o = downloads.normalize({"quality": "720p", "container": "mp4"})
+    y = downloads.ydl_options(o, tmp_path)
+    assert y["format"].startswith("bv*[height<=720]+ba") and y["merge_output_format"] == "mp4"
+    a = downloads.normalize({"mode": "audio_only"})
+    ya = downloads.ydl_options(a, tmp_path)
+    assert ya["format"] == "ba/b" and ya["postprocessors"][0]["preferredcodec"] == "mp3"
+    c = downloads.normalize({"start": "0:10", "end": "0:20", "subtitles": True})
+    yc = downloads.ydl_options(c, tmp_path)
+    assert "download_ranges" in yc and yc["writesubtitles"]
+    with pytest.raises(ValueError):
+        downloads.normalize({"quality": "999p"})
+
+
+def test_out_of_sync_video_is_detected_and_repaired(tmp_path):
+    import downloads
+
+    bad = tmp_path / "bad.mkv"
+    # 4 s test video; the same 4 s of audio starts 1.5 s late → clearly out of sync
+    subprocess.run([config.FFMPEG, "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=4",
+                    "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                    "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                    str(bad)], check=True, capture_output=True)
+    rep = downloads.sync_report(bad)
+    assert rep["has_video"] and rep["has_audio"] and not rep["ok"] and rep["offset"] > 1.0
+    log: list[str] = []
+    fixed = downloads.fix_sync(bad, log)
+    assert fixed["ok"], log
+    assert any("fixed" in l for l in log)
+
+
+def test_drm_detected_even_when_not_flagged():
+    import discover
+
+    assert discover.is_drm({"has_drm": True})
+    vimeo_like = {"formats": [{"url": "https://cdn.example/v2/playlist/drm/cbcs,derivedv2,abc/x.m3u8"}]}
+    assert discover.is_drm(vimeo_like)
+    assert not discover.is_drm({"formats": [{"url": "https://cdn.example/hls/720p/index.m3u8"}]})
+    assert health.classify("Unable to open key file skd://drm").kind == "drm"
+
+
+def test_download_links_expire(tmp_path, monkeypatch):
+    import downloads
+
+    f = tmp_path / "v.mp4"
+    f.write_bytes(b"x")
+    lid = downloads.make_link(f)
+    assert downloads.resolve_link(lid) == f
+    assert downloads.resolve_link("not-a-real-id") is None
+    monkeypatch.setitem(config.CFG, "download_link_hours", -1)
+    assert downloads.resolve_link(downloads.make_link(f)) is None

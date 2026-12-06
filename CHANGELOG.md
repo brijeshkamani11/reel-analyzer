@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased (v0.3.0) · Any link, full downloads
+
+- **Any public video link** for `analyze_video` and the new tools: 1,800+ sites, generic web pages
+  (`<video>`, embedded players, `og:video`, JSON-LD, `.m3u8`/`.mpd`/`.mp4` inside scripts), short and
+  redirect links (HTTP 3xx and meta-refresh), direct files, HLS/DASH streams; browser impersonation
+  retry for bot-protected sites
+- **`find_videos`**: every video at a link with qualities, codecs, audio tracks, subtitles and
+  delivery type; DRM and live flags
+- **`download_video`**:
+  - choices: quality, container (mp4/mkv/webm), mode (video+audio / video_only / audio_only),
+    audio format (mp3/m4a/opus/wav/flac), embedded subtitles, exact clips (`start`/`end`),
+    playlist item, exact `format_id`
+  - HLS/DASH chunks downloaded in parallel and joined
+  - **A/V sync verified with ffprobe and repaired automatically** (lossless re-timestamp, then
+    audio resample)
+  - expiring `/dl/...` links for remote users
+- **Safety:** every link and redirect hop must resolve to a public address (blocks LAN, loopback and
+  cloud-metadata), file size limit, rate limit counts new downloads
+- **DRM detection** even when the site doesn't flag it (found on a Vimeo stream during testing):
+  refused with a clear explanation, never decrypted
+- New failure types with why/fix: `blocked`, `no_video_found`, `forbidden`, `drm`, `live`, `too_big`
+- Tests: 40 offline tests, including a generated out-of-sync video that gets repaired, redirect
+  following on a local server, and page scanning
+
 ## v0.2.0 — 2026-12-06 · First public release
 
 **Watching videos**

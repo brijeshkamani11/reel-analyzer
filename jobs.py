@@ -135,12 +135,56 @@ class Job:
             ev.set()
 
     def _run(self, want_captions: bool) -> None:
-        site = "Instagram" if "instagram" in self.key.lower() or self.key.startswith("ig_") else "YouTube"
+        from urllib.parse import urlparse
+
+        if self.key.startswith("ig_"):
+            site = "Instagram"
+        elif self.key.startswith("yt_"):
+            site = "YouTube"
+        else:
+            site = (urlparse(self.url).hostname or "web").removeprefix("www.")
         cookies = "with your Instagram cookies" if site == "Instagram" and media._has_cookies() else "no sign-in"
         t = time.time()
         try:
             self.stage = f"reading the {site} page"
-            info, caption = media.fetch_info(self.url, want_captions, self.notes, self.attempts)
+            if media.is_fast_path(self.url):
+                info, caption = media.fetch_info(self.url, want_captions, self.notes, self.attempts)
+            else:
+                import discover
+
+                info, used = discover.extract_any(self.url, self.attempts)
+                entries, seen = [], set()
+                for e in info.get("entries") or []:  # same file referenced twice counts once
+                    k = e and (e.get("url") or e.get("webpage_url"))
+                    if e and k not in seen:
+                        seen.add(k)
+                        entries.append(e)
+                if len(entries) == 1:
+                    info, used = discover.extract_any(entries[0].get("url") or entries[0].get("webpage_url"),
+                                                      self.attempts)
+                elif entries:  # page/playlist with several videos: analyze the first one
+                    first = entries[0].get("url") or entries[0].get("webpage_url")
+                    self.notes.append(f"This link has {len(entries)} videos; analyzed #1. Use find_videos to "
+                                      "list them and analyze_video on a specific one.")
+                    info, used = discover.extract_any(first, self.attempts)
+                info.setdefault("webpage_url", used)
+                if discover.is_drm(info):
+                    raise media.StageError("download", health.Failure(
+                        "drm", "The publisher encrypts this video with DRM.",
+                        "It can't be analyzed or downloaded with this tool.", False, health.WHY["drm"]),
+                        self.attempts)
+                caption = None
+                if want_captions and (c := media.pick_caption(info)):
+                    try:
+                        import urllib.request
+
+                        import urlsafe
+                        urlsafe.check_public(c[1])
+                        raw = urllib.request.urlopen(c[1], timeout=20).read().decode("utf-8", "replace")
+                        segs = media.parse_vtt(raw)
+                        caption = (c[0], segs) if segs else None
+                    except Exception:
+                        self.notes.append("Site captions couldn't be fetched; used speech recognition instead.")
             self.info = {k: info.get(k) for k in INFO_KEYS}
             self.step(f"Read the {site} page ({cookies})", "ok", time.time() - t,
                       f"'{(info.get('title') or '')[:60]}', {fmt_ts(info.get('duration') or 0)}"

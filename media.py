@@ -18,10 +18,14 @@ from config import CFG, FFMPEG, FFPROBE, HOME, NODE, find_whispercpp, fmt_ts, gp
 
 Seg = tuple[float, float, str]  # (start s, end s, text)
 
-ALLOWED_HOSTS = {
+FAST_PATH_HOSTS = {  # handled directly; any other public link goes through discover.py
     "instagram.com", "www.instagram.com", "m.instagram.com",
     "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
 }
+
+
+def is_fast_path(url: str) -> bool:
+    return (urlparse(url.strip()).hostname or "").lower() in FAST_PATH_HOSTS
 
 
 class StageError(Exception):
@@ -33,11 +37,16 @@ class StageError(Exception):
 
 
 def validate_url(url: str) -> str:
+    """Any public http(s) link. Links that resolve to private/local addresses are refused."""
+    import urlsafe
+
     url = url.strip()
-    p = urlparse(url)
-    if p.scheme not in ("http", "https") or (p.hostname or "").lower() not in ALLOWED_HOSTS:
-        raise StageError("input", health.classify(
-            "Only instagram.com, youtube.com and youtu.be links are supported."))
+    if is_fast_path(url):
+        return url
+    try:
+        urlsafe.check_public(url)
+    except urlsafe.UnsafeURL as e:
+        raise StageError("input", health.classify(str(e))) from None
     return url
 
 

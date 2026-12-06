@@ -1,6 +1,8 @@
 # Reel Analyzer
 
-**Let Claude watch Instagram Reels and YouTube videos — speech *and* visuals, in sync.**
+**Let Claude watch, and download, videos from any link: Instagram Reels, YouTube, Facebook, X,
+TikTok, Vimeo, news sites, web pages, short links and raw HLS/DASH streams. Speech *and* visuals,
+in sync.**
 
 [![CI](https://github.com/brijeshkamani11/reel-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/brijeshkamani11/reel-analyzer/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -40,7 +42,16 @@ flowchart LR
 ```
 
 **Features**
-- Instagram Reels/posts and YouTube videos/Shorts; YouTube captions are used when available
+- **Any public video link:**
+  - 1,800+ sites via yt-dlp, plus any web page with a `<video>`, embedded player, `og:video`,
+    or `.m3u8`/`.mpd`/`.mp4` link inside its scripts
+  - short and redirect links (followed safely)
+  - direct files, and HLS/DASH streams made of chunks
+  - site captions are used when available
+- **Download whole videos** at the quality, container and mode you choose (or extract the audio):
+  - separate video and audio streams are merged and **checked for sync**, then repaired
+    automatically if they drift
+  - remote users get an expiring download link
 - Accurate multilingual speech (large-v3-turbo; Hindi tested) on NVIDIA, AMD, Intel or Apple GPUs,
   with automatic CPU fallback
 - Frames chosen at hard cuts **and** gradual transitions or pans, never blurred mid-transition
@@ -172,9 +183,51 @@ directly. Chrome/Edge direct reading usually fails on Windows because of cookie 
 |---|---|
 | `analyze_video(url, frames=0, prefer_captions=True)` | Time-synced timeline: a frame per visual change and the speech heard during it. `frames=0` = automatic (16 for reels, 20 up to 10 min, 24 longer; max 32) |
 | `look_closer(url, start, end, frames=8)` | Up to 16 sharper (1024 px) frames plus the exact speech for any time range: "what flashes at 0:39?", small on-screen text |
+| `find_videos(url)` | Lists every video at a link (page, playlist, short link, stream) with all qualities, codecs, audio tracks, subtitles and delivery type; flags DRM and live streams |
+| `download_video(url, quality, container, mode, audio_format, subtitles, start, end, item, format_id)` | Saves the full video (or a clip, or audio only) and verifies A/V sync. Returns the file path and an expiring link |
 | `status(check_url="")` | Quick health summary: engines, cookie expiry, yt-dlp age, cache, last ok/error of each stage, recent errors with fixes |
 | `diagnose()` | Live check of every dependency (~5 s): server crashes, ffmpeg, Node, disk, yt-dlp, cookies, **live Instagram test**, **live YouTube test**, **GPU self-test**, CPU fallback, **public address**. Each ✅/⚠️/❌ with why it matters and the fix |
 | `maintenance(action)` | `update_ytdlp` (then auto-restart), `clear_cache`, `restart_server`. Claude is told to ask first |
+
+## Downloading videos
+
+Ask Claude things like *"download this in 720p"*, *"save just the audio as mp3"*, *"get 1:20–1:45 as a clip"*
+or *"what qualities are available?"*.
+
+| Option | Values |
+|---|---|
+| `quality` | `best` · `2160p` · `1440p` · `1080p` · `720p` · `480p` · `360p` · `240p` · `worst` (picks the best version at or below that height) |
+| `container` | `mp4` (default, plays everywhere) · `mkv` · `webm` · `auto` |
+| `mode` | `video+audio` (default) · `video_only` · `audio_only` |
+| `audio_format` | `mp3` · `m4a` · `opus` · `wav` · `flac` · `best` (audio_only) |
+| `subtitles` | `true` embeds available subtitles |
+| `start` / `end` | Save only a clip (`"1:20"`, `"95.5"`), cut exactly at those times |
+| `item` | Which video on a page or playlist (`0` = all, up to 50) |
+| `format_id` | An exact format from `find_videos` (expert use, e.g. `"137+140"`) |
+
+**How links are handled:**
+- **Short and redirect links:** followed hop by hop (HTTP 3xx and HTML meta-refresh). Every hop
+  must be a public internet address, so a link can't reach your home or cloud network. This
+  protects a public server.
+- **Web pages:** yt-dlp's site readers first, then its generic page reader. If both fail, the page
+  itself is scanned for `<video>`/`<source>`, `og:video`/`twitter:player`, iframes, JSON-LD and
+  `.m3u8`/`.mpd`/`.mp4` links in scripts. Each one found is tried. Sites with bot protection are
+  retried with browser impersonation.
+- **HLS/DASH streams:** chunks download in parallel and are joined into one file.
+- **Audio/video sync:** after merging, `ffprobe` compares the start time and length of the audio and
+  video tracks. If they're off by more than 0.1 s, it re-timestamps them losslessly; if that's not
+  enough, it resamples the audio to the video clock. The result is reported.
+- **Where files go:** `~/Downloads/Reel Analyzer` (Docker: `/data/downloads`). Remote users (claude.ai or
+  phone) get a `/dl/<random-id>/<file>` link that opens in the phone browser and expires after 24 h.
+
+**Refused on purpose:**
+- **DRM-encrypted videos** (streaming services, some Vimeo videos), detected even when the site
+  doesn't flag it.
+- **Live streams that are still running** (use the replay later).
+- **Files over `download_max_gb`.**
+- **Videos that need a login you haven't provided.**
+
+Only download videos you have the right to save.
 
 ## Keeping you informed
 
@@ -238,6 +291,10 @@ Settings come from (later wins): defaults → `~/.reel-analyzer/config.json` →
 | `cache_hours` / `cache_max_gb` | `24` / `3` | Cache lifetime and size |
 | `rate_limit_per_hour` | `60` | New videos per hour over HTTP (0 = unlimited) |
 | `cookies_file` / `cookies_browser` | — | Instagram sign-in |
+| `download_dir` | `~/Downloads/Reel Analyzer` | Where downloaded files are saved |
+| `download_max_gb` | `4` | Refuse single files larger than this |
+| `download_link_hours` | `24` | Lifetime of `/dl/...` download links |
+| `allow_private_networks` | `false` | Keep `false` on any server reachable from the internet |
 
 ## Where it runs (honest status)
 
@@ -249,6 +306,8 @@ Settings come from (later wins): defaults → `~/.reel-analyzer/config.json` →
 | Claude Code / Claude Desktop via `--stdio` | ✅ Protocol tested (tools list over stdio) |
 | NVIDIA on Windows (official CUDA build), Linux CUDA/Vulkan builds, Apple Metal | ⚠️ Installer paths written but **not yet tested on real hardware**. Please open an issue with the output |
 | Instagram from cloud or datacenter servers | ⚠️ Often blocked by Instagram; home connections work best |
+| Downloads tested live | ✅ Generic page `<video>`, http→https redirect, HLS stream (5 qualities, clip), YouTube (8 qualities, separate streams merged in sync, MP3), Vimeo embed found by page scan (DRM correctly refused) |
+| Facebook, X, TikTok and other sites | ⚠️ Handled through yt-dlp's site readers but not individually tested here; many need cookies for anything not fully public |
 
 If you run it on hardware marked ⚠️, please
 [report how it went](https://github.com/brijeshkamani11/reel-analyzer/issues/new?template=hardware_report.yml);
@@ -269,6 +328,10 @@ Start by asking Claude to **run `diagnose`**. It checks every part live and says
 | claude.ai says the connector is unreachable | The PC is off or asleep, or the tunnel is down → `diagnose` "Public access" line |
 | Windows: "DLL load failed … filename too long" | Deep folder path → keep the venv at the short path (`start.ps1` and `install.py` do this) |
 | "Still working — call again" | Long video → it continues in the background; call again in the suggested time |
+| `drm` | The publisher encrypts the video → it can't be downloaded; use their app's offline feature |
+| `no_video_found` | The page has no fetchable video (often a login wall) → open it in a browser; if it plays, right-click the video → *Copy video address* and share that |
+| `forbidden` (403) | The site blocks automated requests, or it's region or login restricted → try later, or from a home connection |
+| `blocked` | The link points to a private or local address → only public internet links are allowed |
 
 **Does Claude hear music or sound effects?** No. Only speech is transcribed. Visuals are covered by frames.<br>
 **Does my data leave my machine?** Video processing is local. Claude receives the transcript and frames.

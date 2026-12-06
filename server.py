@@ -160,14 +160,19 @@ mcp = MCPServer(
     name="reel-analyzer",
     title="Reel Analyzer",
     instructions=(
-        "Use analyze_video whenever the user shares an Instagram Reel, YouTube Short or YouTube "
-        "video link and wants it watched, summarized, transcribed or explained. The result is a "
+        "Use analyze_video whenever the user shares a video link (Instagram, YouTube, Facebook, X, "
+        "TikTok, Vimeo, news sites, any web page with a video, short links, direct .mp4/.m3u8 links) "
+        "and wants it watched, summarized, transcribed or explained. The result is a "
         "timeline: one frame per visual change with the speech heard during it placed right before "
         "it. Describe what is shown while each line is said and read on-screen text from frames.\n"
         "For follow-up questions about a moment that no frame covers, or small on-screen text, call "
         "look_closer with a time range instead of guessing. Results are cached per link for 24 h, so "
         "repeat calls are fast.\n"
-        "Tools: analyze_video (watch), look_closer (zoom into a time range), status (quick health "
+        "When the user wants the video FILE (download/save/convert/extract audio), call find_videos "
+        "first if they haven't chosen a quality, show the options briefly, then download_video with "
+        "their choices. Give them the download link (remote) or file path (local) from the result.\n"
+        "Tools: analyze_video (watch), look_closer (zoom into a time range), find_videos (list videos + "
+        "formats at any link), download_video (save the file), status (quick health "
         "summary), diagnose (full live check of every dependency: Instagram, YouTube, GPU, CPU fallback, "
         "ffmpeg, Node, disk, cookies, Tailscale public access), maintenance (update_ytdlp / "
         "clear_cache / restart_server).\n"
@@ -186,7 +191,8 @@ mcp = MCPServer(
 @mcp.tool(
     title="Analyze video",
     description=(
-        "Watch an Instagram Reel or YouTube video/Short from its link. Returns metadata and a "
+        "Watch a video from its link: Instagram, YouTube, Facebook, X, TikTok, Vimeo, any web page "
+        "with a video, short/redirect links, direct .mp4/.m3u8/.mpd links. Returns metadata and a "
         "time-synced timeline: a frame for each visual change (cuts, transitions, new elements) with "
         "the timestamped speech heard during it. frames: max frames, 0 = automatic (16 reels, 20 up to "
         "10 min, 24 longer; max 32). prefer_captions: use YouTube's own captions when available. "
@@ -301,6 +307,98 @@ async def look_closer(url: str, start: str, end: str, frames: int = 8, ctx: Cont
             line += "\n" + "\n".join(f"🗣 [{fmt_ts_precise(x[0])}–{fmt_ts_precise(x[1])}] {x[2]}" for x in said)
         out += [line, Image(data=Path(s["jpg"]).read_bytes(), format="jpeg")]
     return out
+
+
+@mcp.tool(
+    title="Find videos at a link",
+    description=(
+        "Inspect any public link (site page, short/redirect link, web page with an embedded player, "
+        "direct .mp4/.m3u8/.mpd) and list the video(s) found with every available quality, codec, "
+        "audio track, subtitle language and delivery type (direct, HLS, DASH). Use before "
+        "download_video so the user can choose."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+)
+async def find_videos(url: str) -> str:
+    import discover
+
+    try:
+        media.validate_url(url)
+    except media.StageError as e:
+        raise ToolError(failure_text("input", e.failure))
+    attempts: list[str] = []
+    t0 = time.time()
+    try:
+        info, used = await anyio.to_thread.run_sync(discover.extract_any, url, attempts)
+    except media.StageError as e:
+        raise ToolError(failure_text(e.stage, e.failure, attempts=e.attempts or attempts))
+    report = discover.describe(info, used)
+    return (f"{report}\n\nWhat happened ({time.time() - t0:.1f}s):\n" + "\n".join(f"  • {a}" for a in attempts))
+
+
+@mcp.tool(
+    title="Download video",
+    description=(
+        "Download the whole video (or audio) from any public link to a file, merging separate "
+        "video+audio streams and verifying they're in sync. Options: quality best|2160p|1440p|1080p|"
+        "720p|480p|360p|240p|worst; container mp4|mkv|webm|auto; mode video+audio|video_only|"
+        "audio_only; audio_format mp3|m4a|opus|wav|flac|best (audio_only); subtitles true to embed; "
+        "start/end ('1:20') to save only a clip; item = which video on a page/playlist (0 = all); "
+        "format_id = exact format from find_videos. Returns the saved file path and, for remote "
+        "users, an expiring download link. Big files may need a second call to collect the result. "
+        "DRM-protected and still-live streams are refused."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
+)
+async def download_video(url: str, quality: str = "best", container: str = "mp4", mode: str = "video+audio",
+                         audio_format: str = "", subtitles: bool = False, start: str = "", end: str = "",
+                         item: int = 1, format_id: str = "", ctx: Context = None) -> str:
+    import downloads
+
+    try:
+        media.validate_url(url)
+        opts = downloads.normalize({"quality": quality, "container": container, "mode": mode,
+                                    "audio_format": audio_format, "subtitles": subtitles,
+                                    "start": start or None, "end": end or None, "item": item,
+                                    "format_id": format_id})
+    except media.StageError as e:
+        raise ToolError(failure_text("input", e.failure))
+    except ValueError as e:
+        raise ToolError(f"❌ Invalid option: {e}")
+    t0 = time.time()
+    job = downloads.get_job(url, opts, before_new=check_rate_limit)
+    deadline = t0 + float(CFG["tool_time_budget_seconds"])
+    last = None
+    while not job.done.is_set() and time.time() < deadline:
+        if ctx is not None and (job.stage, job.progress[:12]) != last:
+            last = (job.stage, job.progress[:12])
+            try:
+                await ctx.report_progress(0, None, f"{job.stage} {job.progress}".strip())
+            except Exception:
+                pass
+        await anyio.sleep(0.5)
+    steps = "\n".join(f"  {x}" for x in job.log) or "  (starting)"
+    if not job.done.is_set():
+        return (f"⏳ Still downloading — nothing has failed.\nVideo: {job.title or job.url}\n"
+                f"Now: {job.stage} {job.progress}\nSteps so far:\n{steps}\n"
+                "Call download_video again with the same link and options in ~30-60 s to get the file "
+                "(the download keeps running in the background).")
+    if job.error:
+        raise ToolError(failure_text(job.error.stage, job.error.failure,
+                                     attempts=job.error.attempts or job.attempts, log_lines=job.log))
+    base = TRANSPORT.get("base") if TRANSPORT["mode"] == "http" else None
+    warn = [l for l in job.log if l.startswith(("⚠", "↺"))]
+    return "\n".join([
+        f"✅ Downloaded: {job.title}",
+        f"Options: quality {opts['quality']}, {opts['mode']}, container {opts['container']}"
+        + (f", audio {opts['audio_format']}" if opts["mode"] == "audio_only" else "")
+        + (f", clip {start or '0'}–{end or 'end'}" if (start or end) else ""),
+        "", *downloads.file_lines(job, base), "",
+        "What happened:", steps, "",
+        "Tell the user where the file is"
+        + (" and give them the download link (it opens in a phone browser; it expires)." if base else ".")
+        + (" Mention the sync/repair notes above." if warn else ""),
+    ])
 
 
 @mcp.tool(
@@ -435,15 +533,31 @@ class Gate:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"].rstrip("/") or "/"
+            headers = dict(scope.get("headers") or [])
             if path == "/healthz":
                 return await self._reply(send, 200, {"ok": True, "uptime_s": int(time.time() - STARTED),
                                                      "gpu": media.gpu_available()})
-            if path == "/mcp":
-                auth = dict(scope.get("headers") or []).get(b"authorization", b"").decode()
-                if not hmac.compare_digest(auth.encode(), f"Bearer {self.token}".encode()):
-                    return await self._reply(send, 401, {"error": "missing or wrong 'Authorization: Bearer <token>'"})
-                new = f"/{self.token}/mcp"
-                scope = dict(scope, path=new, raw_path=new.encode())
+            if path.startswith("/dl/") and scope["method"] in ("GET", "HEAD"):
+                # /dl/<unguessable id>/<filename>: finished downloads for remote users (expiring)
+                import downloads
+                from starlette.responses import FileResponse
+
+                parts = path.split("/")
+                file = downloads.resolve_link(parts[2]) if len(parts) >= 3 else None
+                if not file:
+                    return await self._reply(send, 404, {"error": "link expired or not found"})
+                return await FileResponse(file, filename=file.name)(scope, receive, send)
+            if path == "/mcp" or path == f"/{self.token}/mcp":
+                if path == "/mcp":
+                    auth = headers.get(b"authorization", b"").decode()
+                    if not hmac.compare_digest(auth.encode(), f"Bearer {self.token}".encode()):
+                        return await self._reply(send, 401, {"error": "missing or wrong 'Authorization: Bearer <token>'"})
+                    new = f"/{self.token}/mcp"
+                    scope = dict(scope, path=new, raw_path=new.encode())
+                host = (headers.get(b"x-forwarded-host") or headers.get(b"host") or b"").decode().split(",")[0].strip()
+                if host:  # remember how Claude reaches us, to build download links that work for it
+                    local = host.startswith(("127.0.0.1", "localhost", "[::1]"))
+                    TRANSPORT["base"] = CFG.get("public_url") or f"{'http' if local else 'https'}://{host}"
         await self.app(scope, receive, send)
 
 
