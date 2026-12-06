@@ -25,3 +25,4 @@ data/
 
 # Built skill package (attach to releases instead)
 dist/
+rclone.conf

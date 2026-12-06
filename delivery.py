@@ -176,6 +176,15 @@ def rclone_exe() -> str | None:
     return None
 
 
+def rclone_config() -> list[str]:
+    """Explicit --config for rclone. Kept in the data folder because on Windows, apps started from a
+    packaged (MSIX) app get a private redirected AppData; a config saved there is invisible to the
+    server when Task Scheduler starts it."""
+    from config import HOME
+    p = Path(CFG.get("rclone_config") or HOME / "rclone.conf")
+    return ["--config", str(p)] if p.is_file() else []
+
+
 def cloud_ready() -> tuple[bool, str]:
     remote = (CFG.get("cloud_remote") or "").strip()
     if not remote:
@@ -192,18 +201,23 @@ def cloud_upload(path: Path) -> str:
     ok, remote = cloud_ready()
     if not ok:
         raise RuntimeError(remote)
-    exe = rclone_exe()
+    exe = [rclone_exe(), *rclone_config()]
     dest = remote.rstrip("/")
-    r = subprocess.run([exe, "copy", str(path), dest], capture_output=True, stdin=subprocess.DEVNULL,
+
+    def errors(stderr: str) -> str:  # keep real errors, drop rclone's informational NOTICE lines
+        lines = [l for l in stderr.splitlines() if "NOTICE" not in l and l.strip()]
+        return " | ".join(lines)[-400:] or stderr[-400:]
+
+    r = subprocess.run([*exe, "copy", str(path), dest], capture_output=True, stdin=subprocess.DEVNULL,
                        text=True, timeout=7200)
     if r.returncode:
-        raise RuntimeError(f"rclone upload failed: {r.stderr[-300:]}")
+        raise RuntimeError(f"rclone upload failed: {errors(r.stderr)}")
     hours = int(CFG.get("download_link_hours", 24))
-    r = subprocess.run([exe, "link", f"{dest}/{path.name}", "--expire", f"{hours}h"],
+    r = subprocess.run([*exe, "link", f"{dest}/{path.name}", "--expire", f"{hours}h"],
                        capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)
-    if r.returncode:  # some backends don't support --expire
-        r = subprocess.run([exe, "link", f"{dest}/{path.name}"],
+    if r.returncode:  # some backends (Google Drive) don't support --expire
+        r = subprocess.run([*exe, "link", f"{dest}/{path.name}"],
                            capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)
     if r.returncode or not r.stdout.strip():
-        raise RuntimeError(f"Uploaded, but couldn't create a share link: {r.stderr[-300:]}")
+        raise RuntimeError(f"Uploaded, but couldn't create a share link: {errors(r.stderr)}")
     return r.stdout.strip().splitlines()[-1]

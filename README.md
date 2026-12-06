@@ -230,6 +230,18 @@ or *"what qualities are available?"*.
 | `cloud` | Upload to your Google Drive / OneDrive / Dropbox with [rclone](https://rclone.org), then a share link | 🚀 from anywhere | One-time: install rclone, `rclone config`, set `cloud_remote` (e.g. `"gdrive:Reel Analyzer"`) |
 | `server` / `auto` | `/dl/...` link through your tunnel (`auto` also adds a tested direct link when one exists) | OK | Limited by your home upload speed |
 
+**Setting up `cloud` with Google Drive:**
+1. Install rclone (`winget install Rclone.Rclone` / `brew install rclone`).
+2. Run `rclone --config ~/.reel-analyzer/rclone.conf config create gdrive drive scope drive.file`.
+   Your browser opens: sign in and allow. `drive.file` means rclone only sees files it uploads.
+3. Set `"cloud_remote": "gdrive:Reel Analyzer"` in `config.json`, then restart. Check with `diagnose`.
+
+Keep the rclone config in the data folder as shown. On Windows, programs started from packaged apps
+(like the Claude desktop app) get a private copy of `AppData`, which a server started by Task Scheduler
+can't see. Drive share links are "anyone with the link" and don't expire, so delete old files from the
+Drive folder now and then. rclone's shared Google sign-in app is being retired during 2026; `diagnose`
+warns about it and links to creating your own client ID.
+
 **Refused on purpose:**
 - **DRM-encrypted videos** (streaming services, some Vimeo videos), detected even when the site
   doesn't flag it.

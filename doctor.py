@@ -219,11 +219,40 @@ def check_public_access():
     return _probe(name, f"https://{host}")
 
 
+def check_cloud():
+    import delivery
+
+    name = "Cloud delivery (rclone)"
+    if not CFG.get("cloud_remote"):
+        return _r(name, "OK", "not set up (optional: delivery='cloud')")
+    ok, msg = delivery.cloud_ready()
+    if not ok:
+        return _r(name, "FAIL", msg, "delivery='cloud' won't work; downloads still use the server link.",
+                  "Install rclone / set cloud_remote; see README → Getting the file to your phone fast.")
+    root = CFG["cloud_remote"].split(":", 1)[0] + ":"
+    try:
+        r = _run([delivery.rclone_exe(), *delivery.rclone_config(), "about", root], timeout=45)
+    except subprocess.TimeoutExpired:
+        return _r(name, "WARN", "the cloud drive didn't answer within 45 s", "", "Check the PC's internet.")
+    if r.returncode:
+        err = " | ".join(l for l in r.stderr.splitlines() if "NOTICE" not in l)[-200:]
+        return _r(name, "FAIL", f"can't reach {root} ({err})",
+                  "The sign-in may have expired or been revoked.",
+                  f"Reconnect: rclone --config \"{HOME / 'rclone.conf'}\" config reconnect {root}")
+    free = next((l.split(":", 1)[1].strip() for l in r.stdout.splitlines() if l.startswith("Free")), "?")
+    if "shared Google Drive client_id" in r.stderr:
+        return _r(name, "WARN", f"{CFG['cloud_remote']} works ({free} free), but uses rclone's shared Google sign-in app",
+                  "rclone's shared Google app is being retired during 2026 and may stop working suddenly.",
+                  "Create your own free client ID (https://rclone.org/drive/#making-your-own-client-id), then "
+                  f"rclone --config \"{HOME / 'rclone.conf'}\" config update {root.rstrip(':')} client_id <id> client_secret <secret>")
+    return _r(name, "OK", f"{CFG['cloud_remote']} reachable ({free} free)")
+
+
 # ---------------------------------------------------------------- run all
 
 def run_all(started: float) -> str:
     checks = [lambda: check_server(started), check_binaries, check_disk, check_ytdlp, check_cookies,
-              check_youtube, check_instagram, check_gpu, check_cpu_engine, check_public_access]
+              check_youtube, check_instagram, check_gpu, check_cpu_engine, check_public_access, check_cloud]
     results = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         for r in pool.map(lambda f: f(), checks):
