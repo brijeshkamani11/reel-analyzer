@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Instagram photo posts and carousels** (`instagram.com/p/…`), which yt-dlp can't read: `analyze_video` returns the
+  caption and every slide (photos whole, video slides as frames with their speech), `download_video` saves every
+  slide in original quality plus one zip (`slides=` to pick, `delivery='direct'` for Instagram's own links),
+  `look_closer` gives slides at full resolution, `get_transcript` gives caption + speech, `find_videos` lists slides
+- Analyzed posts are reused by downloads and follow-ups (one Instagram request per post); music-only video slides no
+  longer show invented speech ("Thank you.")
+- 60 offline tests
+
 ## v0.3.3 — 2026-12-06 · Feedback, reviews and problem reports
 
 - **Feedback, reviews and problem reports**: new `feedback` tool (submit, list, view, update, export) and a

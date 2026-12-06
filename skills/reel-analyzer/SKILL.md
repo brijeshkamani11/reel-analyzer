@@ -12,7 +12,7 @@ quality and format the user wants.
 
 | Tool | Use it for |
 |---|---|
-| `analyze_video(url, frames=0)` | Watching: summary, script, hook, on-screen text, critique, translation |
+| `analyze_video(url, frames=0)` | Watching: summary, script, hook, on-screen text, critique, translation. Also Instagram photo posts and carousels |
 | `look_closer(url, start, end, frames=8)` | A moment the timeline doesn't show well: fast cuts, small text, "what happens at 0:42" |
 | `find_videos(url)` | What's at a link: how many videos, qualities, sizes, audio tracks, subtitles, DRM/live flags |
 | `download_video(url, ...)` | Saving the file, a clip, or the audio only |
@@ -37,6 +37,7 @@ Most messages fall into one of these. Pick the matching path without asking when
 | "what's written at…", "what happens at 1:20", "zoom in", fast montage questions | **Look closer.** `look_closer` on that range |
 | "download", "save", "send me the video", "get the mp4/mp3", "audio only", "clip from 1:20 to 1:45" | **Download.** `download_video` (sometimes after `find_videos`, see section 2) |
 | "what qualities/formats are there", "is 4K available", "how big is it" | **Inspect.** `find_videos` |
+| An Instagram **photo post or carousel** (`instagram.com/p/…`): "what does it say", "describe these", "save the photos" | **Post.** `analyze_video(url)` shows the caption and every slide (photos whole, video slides as frames + speech); `download_video(url)` saves every slide in original quality plus one zip; `slides="2"` / `"1,3"` picks some; `look_closer(url, start="2", end="2")` gives slide 2 at full resolution |
 | "analyze it and also download it" | **Both.** Download first, then analyze: analysis reuses the downloaded file, so nothing is fetched twice |
 | "always…", "from now on…", "I prefer…" about quality/format/language | **Remember.** `preferences(action="set", …)` and confirm in one line |
 | "it's not working", errors, "is the connector OK?" | **Troubleshoot.** `diagnose`, see section 6 |

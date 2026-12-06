@@ -38,6 +38,7 @@ video link with Claude, even from the phone app's **Share** button:
 | You say (first message or any follow-up) | Tool Claude uses |
 |---|---|
 | *(a bare link)* · "what's this about" · summarize · translate · "what's the hook/script" | `analyze_video` |
+| An Instagram photo post or carousel · "what does this post say" · "save these photos" | `analyze_video`, `download_video` |
 | "what happens at 1:20" · "read the text on screen" · fast cuts | `look_closer` |
 | "full transcript" · "exact words" · "subtitles file (.srt)" | `get_transcript` |
 | "what qualities are there" · "is 4K available" · "how big is it" | `find_videos` |
@@ -240,6 +241,21 @@ your own client ID.
 - files over `download_max_gb`,
 - content behind a login you haven't provided.
 
+### Instagram photo posts and carousels
+
+yt-dlp only reads Instagram *videos*, so photo posts and carousels used to fail with "No video formats found".
+The connector now reads `instagram.com/p/…` posts the way Instagram's own web app does (with your Instagram
+sign-in):
+
+- **Analyze:** the caption, likes, location, and every slide in order. Photos are shown whole so Claude can read
+  the text in them, and video slides become frames placed next to the speech heard while each is on screen.
+  Instagram's own alt text is included as a hint.
+- **Download:** every slide in original quality, plus one zip when there are several (one tap on a phone).
+  `slides="2"` or `"1,3"` picks some, and `delivery="direct"` returns Instagram's own file links without a server
+  copy. A post that was already analyzed is copied from the analysis, not downloaded again.
+- **Look closer:** `start`/`end` are slide numbers for posts: `look_closer(url, start="2", end="2")` returns slide 2
+  at full resolution.
+- Reels and single-video posts keep using the video path.
 ## Automatic cleanup
 
 A cleanup job runs every 30 minutes:

@@ -771,3 +771,71 @@ def test_cloud_upload_handles_fullwidth_title_characters(tmp_path, monkeypatch):
     assert delivery.cloud_upload(f).endswith("id=X")
     args, kw = calls[0]
     assert args[args.index("--local-encoding") + 1] == "None" and kw["encoding"] == "utf-8"
+
+
+def test_instagram_photo_posts_and_carousels(tmp_path, monkeypatch):
+    """Photo posts / carousels (yt-dlp can't read them): analyze shows every slide, download saves all + zip."""
+    import asyncio
+    import shutil
+    import zipfile
+
+    import downloads
+    import igpost
+
+    assert igpost.shortcode("https://www.instagram.com/natgeo/p/DeuOR-CjKE9/?img_index=2") == "DeuOR-CjKE9"
+    assert igpost.shortcode("https://www.instagram.com/reel/Dgef5drN8s7/") is None  # reels stay on the video path
+    assert igpost.parse_slides("2-3,1", 4) == [1, 2, 3] and igpost.parse_slides("", 3) == [1, 2, 3]
+    assert igpost.is_filler("Thank you.") and igpost.is_filler("[Music]") and not igpost.is_filler("Thank you all for coming")
+    with pytest.raises(igpost.PostError):
+        igpost._download("https://evil.example.com/a.jpg", tmp_path / "x.jpg")  # only Instagram's CDN
+
+    monkeypatch.setattr(downloads, "INDEX", tmp_path / "index.json")
+    monkeypatch.setitem(config.CFG, "download_dir", str(tmp_path / "dl"))
+    vid = _make_av(tmp_path / "v.mp4", 2)
+    jpg = tmp_path / "p.jpg"
+    subprocess.run([config.FFMPEG, "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:s=320x400",
+                    "-frames:v", "1", str(jpg)], check=True, stdin=subprocess.DEVNULL)
+    slide = {"image_url": "", "alt": "", "tagged": [], "total": 2}
+    post = {"shortcode": "TESTpost01", "url": "https://www.instagram.com/p/TESTpost01/", "media_type": 8,
+            "type": "carousel", "user": "tester", "full_name": "Test", "caption": "Hello world\nsecond line",
+            "taken_at": 0, "likes": 1, "comments": 2, "location": "",
+            "slides": [{**slide, "n": 1, "kind": "photo", "url": "https://a.cdninstagram.com/1.jpg", "width": 320,
+                        "height": 400, "duration": 0, "alt": "a red square"},
+                       {**slide, "n": 2, "kind": "video", "url": "https://a.cdninstagram.com/2.mp4", "width": 320,
+                        "height": 240, "duration": 2}]}
+    fetched = []
+    monkeypatch.setattr(igpost, "fetch", lambda url: fetched.append(url) or json.loads(json.dumps(post)))
+    monkeypatch.setattr(igpost, "_download", lambda u, dest: shutil.copy(jpg if u.endswith(".jpg") else vid, dest) and dest)
+    monkeypatch.setattr(media, "transcribe", lambda p, d, n: ([(0.0, 2.0, "Thank you.")], "en", "test"))
+    d = config.CACHE_DIR / "ig_TESTpost01"
+    shutil.rmtree(d, ignore_errors=True)
+    igpost._kinds.clear()
+    igpost._recent.clear()
+    url = "https://www.instagram.com/p/TESTpost01/"
+    try:
+        res = asyncio.run(server.analyze_video(url))
+        text = "\n".join(x for x in res if isinstance(x, str))
+        assert "carousel of 2 slides (1 photo, 1 video)" in text and "Hello world" in text and "a red square" in text
+        assert sum(not isinstance(x, str) for x in res) == 1 + 3  # the photo + 3 frames of the 2 s video slide
+        assert "Thank you" not in text and "no speech" in text  # music hallucination dropped
+        assert "download_video" in res[-1] and "look_closer" in res[-1]
+
+        out = asyncio.run(server.download_video(url))
+        assert "[2 slides].zip" in out and "slide 1 of 2].jpg" in out and "slide 2 of 2].mp4" in out
+        z = next((tmp_path / "dl").glob("*.zip"))
+        assert len(zipfile.ZipFile(z).namelist()) == 2
+        assert "reused" in asyncio.run(server.download_video(url))
+        one = asyncio.run(server.download_video(url, slides="2"))
+        assert "slide 2 of 2].mp4" in one and ".zip" not in one
+        with pytest.raises(Exception, match="slides must be"):
+            asyncio.run(server.download_video(url, slides="5"))
+        jpg_id = next(f["id"] for f in downloads.list_files() if f["path"].suffix == ".jpg")
+        with pytest.raises(Exception, match="photo/zip"):
+            asyncio.run(server.transform("compress", file_id=jpg_id, target_mb=1))
+        assert "Hello world" in asyncio.run(server.get_transcript(url))
+        lc = asyncio.run(server.look_closer(url, start="1", end="1"))
+        assert sum(not isinstance(x, str) for x in lc) == 1
+        assert "Instagram post by @tester" in asyncio.run(server.my_files())
+        assert len(fetched) == 1  # analyzed once; downloads and follow-ups reuse the saved slides
+    finally:
+        shutil.rmtree(d, ignore_errors=True)

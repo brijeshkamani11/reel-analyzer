@@ -73,6 +73,19 @@ def _has_cookies() -> bool:
     return bool(CFG.get("cookies_file") or CFG.get("cookies_browser"))
 
 
+def site_cookies(domain: str) -> dict:
+    """name -> value of the user's cookies for a site (cookies_file or browser), via yt-dlp's loader,
+    for direct API reads such as Instagram photo posts."""
+    if not _has_cookies():
+        return {}
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts(True)) as y:
+            return {c.name: c.value for c in y.cookiejar if domain in (c.domain or "")}
+    except Exception as e:
+        log.warning("could not load cookies for %s: %s", domain, e)
+        return {}
+
+
 def robust(call, notes: list[str], what: str, attempts: list[str] | None = None):
     """Run call(opts) with: one quick retry for transient errors, then (for auth errors) one
     attempt without cookies, since a public post may still load. Every attempt is logged in

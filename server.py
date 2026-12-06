@@ -166,6 +166,7 @@ def build_timeline(shots: list[dict], segs: list | None, duration: float) -> lis
 
 INTENT_MAP = """WHICH TOOL FOR WHAT (including follow-ups about a video handled earlier in the chat):
 - watch / summarize / explain / translate / hook / script → analyze_video(url)
+- Instagram photo post or carousel (instagram.com/p/…): describe / read the text in the photos → analyze_video(url); save the photos → download_video(url, slides='')
 - what happens at 1:20 / small text / fast cuts → look_closer(url, start, end)
 - full transcript / exact words / subtitles (.srt) → get_transcript(url, format)
 - what qualities/sizes exist / is 4K there → find_videos(url)
@@ -230,11 +231,238 @@ mcp = MCPServer(
 )
 
 
+# ================================================================ Instagram photo posts and carousels
+
+async def is_post(url: str) -> bool:
+    """Instagram /p/ link whose content is photos or a carousel (a single-video post uses the video path)."""
+    import igpost
+
+    if not igpost.shortcode(url):
+        return False
+    return await anyio.to_thread.run_sync(igpost.needs_post_reader, url)
+
+
+async def post_result(url: str, ctx: Context | None = None) -> dict | str:
+    """The analyzed post (cached), or a '⏳ call again' text while slides are still being processed."""
+    import igpost
+    import tasks
+
+    sc = igpost.shortcode(url)
+    if igpost.cached(url):
+        return igpost.cached(url)
+    key = f"post:{sc}"
+    if not any(t.key == key for t in tasks.running()):
+        check_rate_limit()
+    task = tasks.start(key, f"Instagram post {sc}", lambda t: igpost.analyze(url, t.set_progress))
+    deadline = time.time() + float(CFG["tool_time_budget_seconds"])
+    last = None
+    while task.running and time.time() < deadline:
+        if ctx is not None and task.progress != last:
+            last = task.progress
+            try:
+                await ctx.report_progress(0, None, task.progress or "reading the post")
+            except Exception:
+                pass
+        await anyio.sleep(0.4)
+    if task.running:
+        return (f"⏳ Still working on this Instagram post — nothing has failed. Now: {task.progress or 'starting'}. "
+                "Call the same tool again with the same link in ~30 s (finished slides are kept).")
+    if task.error:
+        tasks.forget(key)
+        raise ToolError(failure_text("instagram post", task.error))
+    return task.result
+
+
+def post_header(post: dict) -> list[str]:
+    import igpost
+
+    when = time.strftime("%Y-%m-%d", time.localtime(post["taken_at"])) if post.get("taken_at") else "-"
+    lines = [f"Instagram post by @{post['user']}" + (f" ({post['full_name']})" if post.get("full_name") else ""),
+             f"URL: {post['url']}", f"Type: {igpost.summary(post)}", f"Posted: {when}",
+             f"Likes/comments: {post.get('likes') if post.get('likes') is not None else 'hidden'} / "
+             f"{post.get('comments') if post.get('comments') is not None else '-'}"]
+    if post.get("location"):
+        lines.append(f"Location: {post['location']}")
+    import prefs
+
+    if prefs.summary():
+        lines.append(prefs.summary())
+    return lines
+
+
+def post_followups(url: str) -> list[str]:
+    return ["", "Follow-ups (Reel Analyzer tools; nothing is fetched twice):",
+            f"- Save the photos/videos → download_video(url='{url}') (all slides + one zip) or slides='2' / '1,3'",
+            f"- Just the Instagram file links, no server copy → download_video(url='{url}', delivery='direct')",
+            f"- A slide at full resolution / small text → look_closer(url='{url}', start='2', end='2') (slide numbers)",
+            f"- Caption + speech of video slides as text → get_transcript(url='{url}')",
+            "- Google Drive link of a saved file → deliver(file_id=..., via='cloud')",
+            SERVER_FILES_NOTE]
+
+
+def post_view(post: dict) -> list:
+    """Caption, then every slide in order: photos in full, video slides as frames with the speech heard."""
+    from config import CACHE_DIR
+
+    d = CACHE_DIR / f"ig_{post['shortcode']}"
+    head = post_header(post)
+    notes = post.get("notes") or []
+    if notes:
+        head += ["", "⚠ Warnings / fallbacks used (tell the user about these):"] + [f"- {n}" for n in notes]
+    head += ["", "Caption:", post["caption"] or "(no caption)", "",
+             "POST: every slide in order. Photos are shown whole. Read text in them, describe what's shown; "
+             "'Instagram's description' is Instagram's automatic alt text, a hint only. Video slides are frames "
+             "with the speech heard while each is on screen (music isn't transcribed)."]
+    out: list = ["\n".join(head)]
+    for s in post["slides"]:
+        size = f"{s.get('width')}×{s.get('height')}" if s.get("width") else ""
+        line = f"━━ Slide {s['n']}/{s['total']} · {s['kind']}" + (f" · {size}" if size else "")
+        if s.get("error"):
+            out.append(line + f"\n(not available: {s['error']})")
+            continue
+        extra = ([f"Instagram's description: {s['alt']}"] if s.get("alt") else []) + \
+            ([f"Tagged: {', '.join('@' + t for t in s['tagged'])}"] if s.get("tagged") else [])
+        if s["kind"] == "photo":
+            out.append("\n".join([line, *extra]))
+            out.append(Image(data=(d / s["view"][0]).read_bytes(), format="jpeg"))
+            continue
+        dur = s.get("duration") or 0
+        info = f"{line} · {fmt_ts(dur)}" + (f" · speech: {s.get('lang')}" if s.get("speech") else
+                                             f" · {s.get('speech_error') and 'speech failed: ' + s['speech_error'] or 'no speech'}")
+        out.append("\n".join([info, *extra]))
+        frames = s.get("frames") or []
+        for i, fr in enumerate(frames):
+            a = 0 if i == 0 else (frames[i - 1]["t"] + fr["t"]) / 2
+            b = dur if i == len(frames) - 1 else (fr["t"] + frames[i + 1]["t"]) / 2
+            said = [x for x in s.get("speech") or [] if a <= x[0] < b]
+            out.append(f"  slide {s['n']} at {fmt_ts_precise(fr['t'])}"
+                       + "".join(f"\n  🗣 [{fmt_ts_precise(x[0])}–{fmt_ts_precise(x[1])}] {x[2]}" for x in said))
+            out.append(Image(data=(d / fr["jpg"]).read_bytes(), format="jpeg"))
+    out.append("\n".join(post_followups(post["url"])))
+    return out
+
+
+async def download_post(url: str, slides: str, delivery: str, mode: str) -> str:
+    """Save an Instagram photo post / carousel: every chosen slide in original quality, plus one zip."""
+    import re as _re
+    import shutil as _sh
+    import zipfile
+    from urllib.parse import quote
+
+    import downloads
+    import igpost
+    from config import CACHE_DIR
+
+    if delivery not in ("auto", "direct", "cloud", "server"):
+        raise ToolError("❌ Invalid option: delivery must be auto, direct, cloud or server")
+    if mode == "audio_only":
+        raise ToolError("❌ This link is an Instagram photo post/carousel. Save it with download_video(url) first; "
+                        "then transform(file_id=<a video slide's file_id>, action='audio') extracts a video slide's sound.")
+    post, fresh = igpost.cached(url), None
+    if delivery == "direct" or not post:
+        try:
+            fresh = await anyio.to_thread.run_sync(igpost.fetch, url)
+        except igpost.PostError as e:
+            raise ToolError(failure_text("instagram post", e.failure))
+    info = fresh or post
+    try:
+        which = igpost.parse_slides(slides, len(info["slides"]))
+    except ValueError as e:
+        raise ToolError(f"❌ {e}")
+    chosen = [s for s in info["slides"] if s["n"] in which]
+
+    if delivery == "direct":
+        lines = [f"✅ Instagram's own file links for @{info['user']}'s post ({igpost.summary(info)}). Nothing was "
+                 "saved on the server.", ""]
+        lines += [f"- slide {s['n']} ({s['kind']}, {s.get('width')}×{s.get('height')}): {s['url']}" for s in chosen]
+        oe = _re.search(r"[?&]oe=([0-9A-Fa-f]{8})", chosen[0]["url"] or "") if chosen else None
+        if oe:
+            lines.append(f"Links stop working around {time.strftime('%Y-%m-%d %H:%M', time.localtime(int(oe.group(1), 16)))}.")
+        return "\n".join(lines + ["They open in any browser (long-press → Download on a phone). If one fails, call "
+                                  "download_video again with delivery='auto' to save them on the server.",
+                                  "Give the user the links."])
+
+    opts = {"post": True, "slides": ",".join(map(str, which))}
+    remote = TRANSPORT["mode"] == "http"
+    title = f"@{info['user']} post: " + ((info.get("caption") or "").splitlines() or [info["shortcode"]])[0][:60]
+    prev = [e for e in downloads.previous_downloads(url)
+            if e["opts"] == opts and all(Path(f["path"]).exists() for f in e["files"])]
+    reused = bool(prev)
+    if prev:
+        paths = [Path(f["path"]) for f in prev[0]["files"]]
+    else:
+        if not post:
+            check_rate_limit()
+        name = downloads._safe_name(f"{info['user']} - " + (((info.get("caption") or "").splitlines() or [""])[0][:50]
+                                                         or info["shortcode"])).rstrip(" .")
+        outdir = downloads.download_dir()
+
+        def work() -> list[Path]:
+            if post:  # already saved by the analysis: copy, don't download again
+                d = CACHE_DIR / f"ig_{post['shortcode']}"
+                files = []
+                for s in chosen:
+                    if s.get("file"):
+                        tag = f" [slide {s['n']} of {s['total']}]" if s["total"] > 1 else f" [{post['shortcode']}]"
+                        dest = outdir / f"{name}{tag}{Path(s['file']).suffix}"
+                        _sh.copy2(d / s["file"], dest)
+                        files.append(dest)
+            else:
+                files = igpost.save_slides(fresh, outdir, which, name)
+            if len(files) > 1:
+                z = outdir / f"{name} [{len(files)} slides].zip"
+                with zipfile.ZipFile(z, "w", zipfile.ZIP_STORED) as zf:  # photos/videos are already compressed
+                    for f in files:
+                        zf.write(f, f.name)
+                files.insert(0, z)
+            return files
+
+        try:
+            paths = await anyio.to_thread.run_sync(work)
+        except igpost.PostError as e:
+            raise ToolError(failure_text("instagram post", e.failure))
+        downloads.remember(url, opts, [{"path": str(p), "sync": {}} for p in paths], title, remote=remote)
+
+    base = TRANSPORT.get("base") if remote else None
+    by_n = {s["n"]: s for s in info["slides"]}
+    lines = [f"✅ Saved @{info['user']}'s Instagram post ({igpost.summary(info)}): "
+             f"{len([p for p in paths if p.suffix != '.zip'])} file(s)" + (" (reused, already on the server)" if reused else ""), ""]
+    for p in paths:
+        m = _re.search(r"slide (\d+) of", p.name)
+        s = by_n.get(int(m.group(1))) if m else (by_n.get(1) if p.suffix != ".zip" else None)
+        what = ("all slides" if len(which) == len(info["slides"]) else f"slides {opts['slides']}") + " in one zip" \
+            if p.suffix == ".zip" else \
+            f"{s['kind']} {s.get('width')}×{s.get('height')}" if s else p.suffix[1:]
+        lines.append(f"{'📦' if p.suffix == '.zip' else '📁'} {p.name}  ({downloads.human_size(p.stat().st_size)}; "
+                     f"{what}; file_id {downloads.file_id(p)})")
+        lines.append(f"   download link: {base}/dl/{downloads.make_link(p)}/{quote(p.name)}" if base else f"   saved at: {p}")
+    main = paths[0]
+    if delivery == "cloud":
+        try:
+            lines += ["", await deliver(file_id=downloads.file_id(main), via="cloud")]
+        except ToolError as e:
+            lines.append(f"↺ Cloud upload failed ({str(e)[:200]}); use the links above instead.")
+    fid = downloads.file_id(main)
+    vids = [downloads.file_id(p) for p in paths if p.suffix == ".mp4"]
+    lines += ["", "Follow-ups (Reel Analyzer tools; nothing is downloaded again):",
+              f"- Google Drive link → deliver(file_id='{fid}', via='cloud')",
+              f"- Describe / read the post → analyze_video(url='{url}')",
+              *([f"- A video slide as mp3 / smaller / GIF → transform(file_id='{vids[0]}', action='audio'|'compress'|'gif')"]
+                if vids else []),
+              f"- Delete now / keep longer → manage(file_id='{fid}', action='delete'|'keep')",
+              SERVER_FILES_NOTE, "",
+              "Give the user the " + ("zip link (one tap for everything) and mention the single-slide links."
+                                      if main.suffix == ".zip" else "download link." if base else "file location.")]
+    return "\n".join(lines)
+
+
 @mcp.tool(
     title="Analyze video",
     description=(
         "Watch a video from its link: Instagram, YouTube, Facebook, X, TikTok, Vimeo, any web page "
-        "with a video, short/redirect links, direct .mp4/.m3u8/.mpd links. Returns metadata and a "
+        "with a video, short/redirect links, direct .mp4/.m3u8/.mpd links. Also Instagram photo posts and "
+        "carousels (instagram.com/p/…): returns the caption and every slide (photos whole; video slides as frames "
+        "with their speech). Returns metadata and a "
         "time-synced timeline: a frame for each visual change (cuts, transitions, new elements) with "
         "the timestamped speech heard during it. frames: max frames, 0 = automatic (16 reels, 20 up to "
         "10 min, 24 longer; max 32). prefer_captions: use YouTube's own captions when available. "
@@ -250,6 +478,9 @@ async def analyze_video(url: str, frames: int = 0, prefer_captions: bool = True,
         media.validate_url(url)
     except media.StageError as e:
         raise ToolError(failure_text("input", e.failure))
+    if await is_post(url):  # Instagram photo post / carousel
+        post = await post_result(url, ctx)
+        return [post] if isinstance(post, str) else post_view(post)
     job = jobs.get_job(url, prefer_captions, before_new=check_rate_limit)
     reused = job.done and job.error is None
     await wait_until(job, lambda: job.done, deadline, ctx)
@@ -317,6 +548,37 @@ async def look_closer(url: str, start: str, end: str, frames: int = 8, ctx: Cont
         raise ToolError(failure_text("input", e.failure))
     except Exception:
         raise ToolError("start/end must be seconds (e.g. 12.5) or m:ss (e.g. '0:12').")
+    if await is_post(url):  # for posts, start/end are slide numbers: slides at full resolution
+        import igpost
+        from config import CACHE_DIR
+
+        post = await post_result(url, ctx)
+        if isinstance(post, str):
+            return [post]
+        d = CACHE_DIR / f"ig_{post['shortcode']}"
+        total = len(post["slides"])
+        lo, hi = max(1, min(int(a or 1), total)), max(1, min(int(b or a or 1), total))
+        out: list = [f"Slides {lo}–{hi} of @{post['user']}'s post at full resolution (start/end are slide numbers "
+                     "for posts)."]
+        for s in post["slides"][lo - 1:hi]:
+            if not s.get("file"):
+                continue
+            src = d / s["file"]
+            if s["kind"] == "photo":
+                big = await anyio.to_thread.run_sync(igpost.for_claude, src, d / f"full_{s['n']}.jpg", 1568)
+                out += [f"━━ Slide {s['n']}/{total} · photo · {s.get('width')}×{s.get('height')}",
+                        Image(data=big.read_bytes(), format="jpeg")]
+            else:
+                dur = s.get("duration") or 1
+                n = max(1, min(int(frames or 8), 12))
+                pts = [{"start": dur * i / n, "t": dur * (i + 0.5) / n, "kind": "zoom"} for i in range(n)]
+                shots = await anyio.to_thread.run_sync(media.stills, src, pts, d / f"v{s['n']}", 1024)
+                out.append(f"━━ Slide {s['n']}/{total} · video · {fmt_ts(dur)}: {len(shots)} frames, 1024 px")
+                for x in shots:
+                    said = [y for y in s.get("speech") or [] if y[0] <= x["t"] < y[1]]
+                    out += [f"  at {fmt_ts_precise(x['t'])}" + (f" 🗣 {said[0][2]}" if said else ""),
+                            Image(data=Path(x["jpg"]).read_bytes(), format="jpeg")]
+        return out
     job = jobs.get_job(url, before_new=check_rate_limit)
     await wait_until(job, job.downloaded.is_set, deadline, ctx)
     if job.error:
@@ -369,6 +631,20 @@ async def find_videos(url: str) -> str:
         media.validate_url(url)
     except media.StageError as e:
         raise ToolError(failure_text("input", e.failure))
+    if await is_post(url):
+        import igpost
+
+        try:
+            post = igpost.cached(url) or await anyio.to_thread.run_sync(igpost.fetch, url)
+        except igpost.PostError as e:
+            raise ToolError(failure_text("instagram post", e.failure))
+        lines = post_header(post) + ["", "Slides (original quality):"]
+        for s in post["slides"]:
+            lines.append(f"- slide {s['n']}: {s['kind']} {s.get('width')}×{s.get('height')}"
+                         + (f", {fmt_ts(s['duration'])}" if s["kind"] == "video" and s.get("duration") else ""))
+        return "\n".join(lines + [
+            "", "download_video(url) saves every slide in original quality (plus one zip when there are several); "
+                "slides='2' or '1,3' picks some; delivery='direct' gives Instagram's own file links."])
     attempts: list[str] = []
     t0 = time.time()
     try:
@@ -413,6 +689,8 @@ async def find_videos(url: str) -> str:
         "720p|480p|360p|240p|worst; container mp4|mkv|webm|auto; mode video+audio|video_only|"
         "audio_only; audio_format mp3|m4a|opus|wav|flac|best (audio_only); subtitles true to embed; "
         "start/end ('1:20') to save only a clip; item = which video on a page/playlist (0 = all); "
+        "Instagram photo posts and carousels: saves every photo/video slide in original quality (plus a zip), "
+        "slides = '2' / '1,3' / '2-4' to pick some; "
         "format_id = exact format from find_videos. delivery: auto (default: saved on the server + "
         "download link, plus the site's direct link when one exists) | direct (no server download: just "
         "the site's own file link, fastest, when the video is a single file) | cloud (upload to the "
@@ -424,12 +702,15 @@ async def find_videos(url: str) -> str:
 )
 async def download_video(url: str, quality: str = "", container: str = "", mode: str = "video+audio",
                          audio_format: str = "", subtitles: bool = False, start: str = "", end: str = "",
-                         item: int = 1, format_id: str = "", delivery: str = "auto",
+                         item: int = 1, format_id: str = "", delivery: str = "auto", slides: str = "",
                          ctx: Context = None) -> str:
     import delivery as dlv
     import downloads
     import prefs
 
+    if await is_post(url):
+        return await download_post(url, slides, (delivery or prefs.load().get("default_delivery") or "auto").lower(),
+                                   mode)
     p = prefs.load()  # empty options fall back to the user's saved defaults
     quality = quality or p["default_quality"] or "best"
     container = container or p["default_container"] or "mp4"
@@ -692,6 +973,9 @@ async def transform(action: str, file_id: str = "", url: str = "", start: str = 
         raise ToolError("❌ That video isn't on the server (never downloaded/analyzed, or already cleaned up). "
                         "Call download_video(url=...) first, then transform. my_files() shows what's there.")
     path, title, vurl, note, skey = src
+    if path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".zip"):
+        raise ToolError(f"❌ {path.name} is a photo/zip from an Instagram post; transform edits videos and audio. "
+                        "Pick a video slide's file_id (my_files lists them), or deliver() to send the photos.")
     params = {"start": start, "end": end, "target_mb": target_mb, "height": height, "audio_format": audio_format,
               "at": at, "width": width}
     try:
@@ -768,6 +1052,11 @@ async def get_transcript(url: str, format: str = "text", ctx: Context = None) ->
         media.validate_url(url)
     except media.StageError as e:
         raise ToolError(failure_text("input", e.failure))
+    if await is_post(url):  # photo post / carousel: caption + speech of its video slides
+        import igpost
+
+        post = await post_result(url, ctx)
+        return post if isinstance(post, str) else igpost.transcript_text(post)
     job = jobs.get_job(url, True, before_new=check_rate_limit)
     deadline = time.time() + float(CFG["tool_time_budget_seconds"])
     await wait_until(job, lambda: job.transcribed.is_set(), deadline, ctx)
@@ -896,7 +1185,9 @@ async def my_files() -> str:
         else:
             when = "local file (kept)"
         o = f["opts"]
-        kind = (f"edit: {o['transform']}" if o.get("transform") else f"{o['transcript']} transcript"
+        kind = ("Instagram post " + ("zip of all slides" if f["path"].suffix == ".zip" else "slide")
+                if o.get("post") else
+                f"edit: {o['transform']}" if o.get("transform") else f"{o['transcript']} transcript"
                 if o.get("transcript") else f"{o.get('quality')} {o.get('mode')}")
         lines.append(f"- {f['id']}: {f['title'][:70]} | {downloads.human_size(f['path'].stat().st_size)} | "
                      f"{kind} | {when}" + (" | ☁ in cloud" if f.get("cloud") else "")
@@ -916,6 +1207,16 @@ async def my_files() -> str:
         age = now - jobs.last_used(d.parent)
         lines.append(f"- {(m['info'].get('title') or d.parent.name)[:70]} | {fmt_ts(m.get('duration') or 0)} | "
                      f"last used {fmt_ts(age)} ago | {m['info'].get('webpage_url') or ''}")
+    for d in sorted(CACHE_DIR.glob("ig_*/post.json"), key=lambda p: jobs.last_used(p.parent), reverse=True)[:20]:
+        try:
+            m = json.loads(d.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        found = True
+        import igpost
+
+        lines.append(f"- Instagram post by @{m['user']} ({igpost.summary(m)}) | "
+                     f"last used {fmt_ts(now - jobs.last_used(d.parent))} ago | {m['url']}")
     if not found:
         lines.append("- (none)")
     lines += ["", "Use deliver(file_id=..., via='cloud'|'server'|'direct') to send a download again, or "
