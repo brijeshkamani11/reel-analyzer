@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.3 — 2026-12-06 · Feedback, reviews and problem reports
 
 - **Feedback, reviews and problem reports**: new `feedback` tool (submit, list, view, update, export) and a
   *Send feedback or report a problem* prompt. Claude first understands and improves the report (clear title, summary,
