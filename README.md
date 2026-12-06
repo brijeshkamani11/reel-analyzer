@@ -221,6 +221,15 @@ or *"what qualities are available?"*.
 - **Where files go:** `~/Downloads/Reel Analyzer` (Docker: `/data/downloads`). Remote users (claude.ai or
   phone) get a `/dl/<random-id>/<file>` link that opens in the phone browser and expires after 24 h.
 
+**Getting the file to your phone fast** (`delivery` option, fastest first):
+
+| Delivery | How | Speed | Catch |
+|---|---|---|---|
+| `direct` | The site's own file link (its CDN); nothing passes through your PC. **Tested before it's offered** | 🚀🚀 | Only for single-file videos. YouTube refuses outside its player (detected → falls back). Links expire; some only work on the server's Wi-Fi |
+| Tailscale on the phone | The same server link travels directly phone ↔ PC instead of via the public relay. Install Tailscale on the phone with the same account (detected automatically) | 🚀 (local speed at home) | One-time app install |
+| `cloud` | Upload to your Google Drive / OneDrive / Dropbox with [rclone](https://rclone.org), then a share link | 🚀 from anywhere | One-time: install rclone, `rclone config`, set `cloud_remote` (e.g. `"gdrive:Reel Analyzer"`) |
+| `server` / `auto` | `/dl/...` link through your tunnel (`auto` also adds a tested direct link when one exists) | OK | Limited by your home upload speed |
+
 **Refused on purpose:**
 - **DRM-encrypted videos** (streaming services, some Vimeo videos), detected even when the site
   doesn't flag it.
@@ -322,6 +331,7 @@ Settings come from (later wins): defaults → `~/.reel-analyzer/config.json` →
 | `download_dir` | `~/Downloads/Reel Analyzer` | Where downloaded files are saved |
 | `download_max_gb` | `4` | Refuse single files larger than this |
 | `download_link_hours` | `24` | Lifetime of `/dl/...` download links |
+| `cloud_remote` | — | rclone destination for `delivery="cloud"`, e.g. `gdrive:Reel Analyzer` |
 | `allow_private_networks` | `false` | Keep `false` on any server reachable from the internet |
 
 ## Where it runs (honest status)

@@ -350,6 +350,18 @@ async def find_videos(url: str) -> str:
                                  for e in prev[:3]))
     if downloads.analysis_copy(url):
         extra.append("An analyzed copy exists: audio-only downloads can be extracted from it instantly.")
+    import delivery as dlv
+
+    if not (info.get("entries") or []):
+        d = dlv.direct_link(info, "best")
+        works, check = await anyio.to_thread.run_sync(dlv.verify_direct, d) if d else (False, "")
+        if d and works:
+            extra.append(f"Direct link (fastest delivery, no server download): available"
+                         f"{' up to ' + str(d['height']) + 'p' if d.get('height') else ''} with download_video(delivery='direct')")
+        elif d:
+            extra.append(f"Direct link: not usable ({check}); delivery goes through the server.")
+        else:
+            extra.append("Direct link: not available (separate audio/video streams or chunks); delivery goes through the server.")
     if prefs.summary():
         extra.append(prefs.summary())
     return (f"{report}\n" + ("\n" + "\n".join(extra) + "\n" if extra else "")
@@ -364,15 +376,20 @@ async def find_videos(url: str) -> str:
         "720p|480p|360p|240p|worst; container mp4|mkv|webm|auto; mode video+audio|video_only|"
         "audio_only; audio_format mp3|m4a|opus|wav|flac|best (audio_only); subtitles true to embed; "
         "start/end ('1:20') to save only a clip; item = which video on a page/playlist (0 = all); "
-        "format_id = exact format from find_videos. Returns the saved file path and, for remote "
-        "users, an expiring download link. Big files may need a second call to collect the result. "
-        "DRM-protected and still-live streams are refused."
+        "format_id = exact format from find_videos. delivery: auto (default: saved on the server + "
+        "download link, plus the site's direct link when one exists) | direct (no server download: just "
+        "the site's own file link, fastest, when the video is a single file) | cloud (upload to the "
+        "user's cloud drive and return a share link; needs one-time setup) | server. Returns the "
+        "saved file path and, for remote users, an expiring download link. Big files may need a second "
+        "call to collect the result. DRM-protected and still-live streams are refused."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
 )
 async def download_video(url: str, quality: str = "", container: str = "", mode: str = "video+audio",
                          audio_format: str = "", subtitles: bool = False, start: str = "", end: str = "",
-                         item: int = 1, format_id: str = "", ctx: Context = None) -> str:
+                         item: int = 1, format_id: str = "", delivery: str = "auto",
+                         ctx: Context = None) -> str:
+    import delivery as dlv
     import downloads
     import prefs
 
@@ -381,6 +398,9 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
     container = container or p["default_container"] or "mp4"
     if mode == "audio_only":
         audio_format = audio_format or p["default_audio_format"] or "mp3"
+    delivery = (delivery or p.get("default_delivery") or "auto").lower()
+    if delivery not in ("auto", "direct", "cloud", "server"):
+        raise ToolError("❌ Invalid option: delivery must be auto, direct, cloud or server")
     try:
         media.validate_url(url)
         opts = downloads.normalize({"quality": quality, "container": container, "mode": mode,
@@ -391,6 +411,31 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
         raise ToolError(failure_text("input", e.failure))
     except ValueError as e:
         raise ToolError(f"❌ Invalid option: {e}")
+
+    direct_note = ""
+    if delivery == "direct":
+        # Fastest: hand over the site's own file URL; nothing is downloaded to the server.
+        why_not = ""
+        if mode != "video+audio" or start or end or format_id or opts["container"] not in ("mp4", "auto"):
+            why_not = "the chosen options (clip, audio-only, container or exact format) need processing on the server"
+        else:
+            notes: list[str] = []
+            try:
+                info, _ = await anyio.to_thread.run_sync(lambda: media.fetch_info(url, False, notes, [], item))
+            except media.StageError as e:
+                raise ToolError(failure_text(e.stage, e.failure, attempts=e.attempts))
+            d = dlv.direct_link(info, opts["quality"])
+            works, check = await anyio.to_thread.run_sync(dlv.verify_direct, d) if d else (False, "")
+            if d and works:
+                return "\n".join([f"✅ Direct link ready: {info.get('title') or url}", "", *dlv.describe_direct(d),
+                                  f"   (Tested from the server: it opens. {check})", "",
+                                  "Nothing was downloaded to the server. If the link doesn't open (expired or "
+                                  "network-locked), call download_video again with delivery='auto'.",
+                                  "Give the user the direct link and its notes."])
+            why_not = (f"the site's file link doesn't work outside its own player ({check})" if d else
+                       "this site delivers video and audio as separate streams or in chunks (HLS/DASH), "
+                       "so they must be merged on the server")
+        direct_note = f"↺ No direct link possible ({why_not}); downloaded via the server instead."
     t0 = time.time()
     job = downloads.get_job(url, opts, before_new=check_rate_limit)
     deadline = t0 + float(CFG["tool_time_budget_seconds"])
@@ -413,17 +458,41 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
         raise ToolError(failure_text(job.error.stage, job.error.failure,
                                      attempts=job.error.attempts or job.attempts, log_lines=job.log))
     base = TRANSPORT.get("base") if TRANSPORT["mode"] == "http" else None
-    warn = [l for l in job.log if l.startswith(("⚠", "↺"))]
+    extra: list[str] = [direct_note] if direct_note else []
+    if delivery == "cloud":
+        ok, msg = dlv.cloud_ready()
+        if not ok:
+            extra.append(f"↺ Cloud delivery not available: {msg}")
+        else:
+            for f in job.files:
+                if not f.get("cloud"):
+                    try:
+                        f["cloud"] = await anyio.to_thread.run_sync(dlv.cloud_upload, Path(f["path"]))
+                    except Exception as e:
+                        extra.append(f"↺ Cloud upload failed ({str(e)[:160]}); use the server link instead.")
+            extra += [f"☁ Cloud link ({Path(f['path']).name}): {f['cloud']}" for f in job.files if f.get("cloud")]
+    elif delivery == "auto" and base and job.info and opts["mode"] == "video+audio" and not (start or end):
+        d = dlv.direct_link(job.info, opts["quality"])
+        got = max((dlv.height_of(f["sync"].get("video")) for f in job.files), default=0)
+        if d and (d.get("height") or got) >= got:  # same quality or better (unknown height = same file)...
+            works, _ = await anyio.to_thread.run_sync(dlv.verify_direct, d)
+            if works:  # ...and it actually opens outside the site's player
+                extra += ["", "Alternative, fastest for the same quality (tested: opens):", *dlv.describe_direct(d)]
+    if base and delivery in ("auto", "server"):
+        note = dlv.tailnet_note()
+        if note:
+            extra.append(note)
+    warn = [l for l in job.log + extra if l.startswith(("⚠", "↺"))]
     return "\n".join([
         f"✅ Downloaded: {job.title}",
-        f"Options: quality {opts['quality']}, {opts['mode']}, container {opts['container']}"
+        f"Options: quality {opts['quality']}, {opts['mode']}, container {opts['container']}, delivery {delivery}"
         + (f", audio {opts['audio_format']}" if opts["mode"] == "audio_only" else "")
         + (f", clip {start or '0'}–{end or 'end'}" if (start or end) else ""),
-        "", *downloads.file_lines(job, base), "",
+        "", *downloads.file_lines(job, base), *extra, "",
         "What happened:", steps, "",
         "Tell the user where the file is"
         + (" and give them the download link (it opens in a phone browser; it expires)." if base else ".")
-        + (" Mention the sync/repair notes above." if warn else ""),
+        + (" Mention the notes above (sync repair, fallbacks, delivery tips) briefly." if warn or extra else ""),
     ])
 
 
@@ -433,7 +502,8 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
         "Remember the user's choices across chats (stored on their server). action: get | set | reset. "
         "For set, pass only what changes: default_quality (e.g. 720p), default_container (mp4/mkv/webm), "
         "default_audio_format (mp3/m4a/...), summary_language (answer language for video summaries), "
-        "analysis_focus (what they usually want from an analysis), confirm_download_over_mb, notes. "
+        "analysis_focus (what they usually want from an analysis), confirm_download_over_mb, "
+        "default_delivery (auto/direct/cloud/server), notes. "
         "Call set when the user states a lasting preference ('always 720p', 'summaries in Hindi')."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
@@ -441,7 +511,7 @@ async def download_video(url: str, quality: str = "", container: str = "", mode:
 async def preferences(action: str = "get", default_quality: str | None = None, default_container: str | None = None,
                       default_audio_format: str | None = None, summary_language: str | None = None,
                       analysis_focus: str | None = None, confirm_download_over_mb: int | None = None,
-                      notes: str | None = None) -> str:
+                      default_delivery: str | None = None, notes: str | None = None) -> str:
     import downloads
     import prefs
 
@@ -456,12 +526,14 @@ async def preferences(action: str = "get", default_quality: str | None = None, d
                 downloads.normalize({"container": default_container})
             if default_audio_format:
                 downloads.normalize({"mode": "audio_only", "audio_format": default_audio_format})
+            if default_delivery and default_delivery.lower() not in ("auto", "direct", "cloud", "server"):
+                raise ValueError("default_delivery must be auto, direct, cloud or server")
         except ValueError as e:
             raise ToolError(f"❌ Invalid preference: {e}")
         new = prefs.update({"default_quality": default_quality, "default_container": default_container,
                             "default_audio_format": default_audio_format, "summary_language": summary_language,
                             "analysis_focus": analysis_focus, "confirm_download_over_mb": confirm_download_over_mb,
-                            "notes": notes})
+                            "default_delivery": default_delivery and default_delivery.lower(), "notes": notes})
         return "Saved. Current preferences:\n" + json.dumps(new, indent=2, ensure_ascii=False)
     return "Current preferences:\n" + json.dumps(prefs.load(), indent=2, ensure_ascii=False)
 

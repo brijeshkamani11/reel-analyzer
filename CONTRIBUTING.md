@@ -27,6 +27,8 @@ uv run python server.py --stdio   # or plain `server.py` for HTTP on 127.0.0.1:8
 | `media.py` | Download (with retries/fallbacks), transcription (GPU/CPU), visual change detection |
 | `urlsafe.py` | Redirect / short-link resolution; blocks private and local addresses (SSRF guard) |
 | `discover.py` | Finds videos at any link (yt-dlp + own page scan + impersonation); format summaries; DRM detection |
+| `delivery.py` | Fast delivery: tested direct (CDN) links, Tailscale detection, rclone cloud upload |
+| `prefs.py` | Saved user preferences |
 | `downloads.py` | `download_video`: options → yt-dlp, A/V sync check and repair, expiring links |
 | `health.py` | Error classification (kind/why/fix), health record, proactive warnings |
 | `doctor.py` | `diagnose`: live checks of every dependency |

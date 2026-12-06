@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased · Faster delivery
+
+- `download_video(delivery=…)`:
+  - `direct`: the site's own file link, nothing stored on the server. Every direct link is **tested
+    before it's offered**; YouTube links that refuse outside its player are detected and fall back
+  - `cloud`: upload to Google Drive/OneDrive/Dropbox with rclone, then a share link
+  - `server`
+  - `auto` (default): server link, plus a tested direct link at the same quality when available
+- Direct links show their expiry (including Instagram/Facebook hex `oe=` timestamps) and whether they're
+  locked to the server's network
+- Tailscale detection: if the user's phone is on the same tailnet, results say the link goes directly
+  (no public relay)
+- `find_videos` says whether a usable direct link exists; `preferences` gains `default_delivery`
+- Skill: delivery guidance and phrase mapping ("just the link" → direct, "put it in my Drive" → cloud)
+- 48 offline tests
+
 ## v0.3.0 — 2026-12-06 · Any link, full downloads, Claude skill
 
 - **Any public video link** for `analyze_video` and the new tools: 1,800+ sites, generic web pages

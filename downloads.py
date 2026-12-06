@@ -311,6 +311,7 @@ class DownloadJob:
         self.error: media.StageError | None = None
         self.done = threading.Event()
         self.title = ""
+        self.info: dict = {}
         self.dir = download_dir()
 
     def _hook(self, d: dict) -> None:
@@ -355,6 +356,7 @@ class DownloadJob:
                 info, _ = media.fetch_info(self.url, False, notes, self.attempts, item=self.opts["item"])
                 target = info["webpage_url"]
             self.title = info.get("title") or ""
+            self.info = info  # kept so delivery can offer the site's direct link without another request
             for a in self.attempts:  # show the notable discovery steps (redirects, page-scan finds)
                 if a.startswith(("Followed", "Video found via")):
                     self.log.append(f"✓ {a[:200]}")

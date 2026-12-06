@@ -71,6 +71,8 @@ dump.
 | "from 1:20 to 1:45", "first 30 seconds", "last minute" | `start="1:20", end="1:45"` / `start="0", end="30"`; for "last minute", get the duration first |
 | "the second video on that page", "all of them" | `item=2` / `item=0` |
 | a format code from `find_videos` | `format_id="137+140"` |
+| "just the link", "fastest", "don't save it on my PC" | `delivery="direct"` |
+| "put it in my Drive", "upload to OneDrive" | `delivery="cloud"` |
 
 `analyze_video`: leave `frames=0` (automatic). Use `frames=24–32` only for long or visually dense videos when the
 user wants a detailed visual breakdown.
@@ -101,6 +103,16 @@ Offer next steps in one line ("Want the download, the full transcript, or a clos
 **Downloads.** Lead with what they need: the **download link** (opens in a phone browser; it expires, usually
 after 24 h) for remote users, or the **file path** for users on the same computer. Add the size and format, and
 mention any "↺" sync repair or reuse note from the result in a few words.
+
+**Fastest delivery.** `download_video(delivery=…)`:
+- `auto` (default): the server link, plus a **tested** direct link when the site offers one at the same quality.
+  If a "🚀 Tailscale" note appears, the user's phone gets the server link directly (fast). Pass the note on once.
+- `direct`: when the user says "just give me the link", "fastest", or "don't store it". No server download. If
+  the site doesn't allow it (YouTube, separate streams, HLS), the server downloads instead and says why.
+- `cloud`: when they want it in Google Drive/OneDrive/Dropbox. It needs a one-time rclone setup; the result
+  explains it if missing.
+- Direct links expire (the result says when). If one is network-locked, it works on the same Wi-Fi as the
+  server but not on mobile data; say so.
 
 **Process log and warnings.** Every result has a "What happened" log and may have "⚠ Warnings / fallbacks". Mention
 fallbacks in one plain sentence (e.g. "the GPU wasn't available, so it used the slower CPU engine") and anything

@@ -15,6 +15,7 @@ DEFAULTS = {
     "summary_language": "",        # language Claude should answer in about videos, e.g. "Hindi"
     "analysis_focus": "",          # what the user usually wants from an analysis, e.g. "hook + script"
     "confirm_download_over_mb": 500,  # Claude asks before downloads estimated bigger than this
+    "default_delivery": "",        # auto | direct | cloud | server; empty = auto
     "notes": "",                   # anything else the user wants remembered
 }
 _lock = threading.Lock()

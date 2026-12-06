@@ -290,6 +290,72 @@ def test_child_processes_never_read_stdin():
             f"{py.name}: subprocess call that inherits stdin"
 
 
+def test_direct_link_picks_single_file_formats_only():
+    import delivery
+
+    exp = int(time.time()) + 3600
+    info = {"formats": [
+        {"url": "https://cdn.x/v720.mp4?expire=%d&ip=1.2.3.4" % exp, "protocol": "https", "vcodec": "avc1",
+         "acodec": "mp4a", "height": 720, "ext": "mp4", "tbr": 1500},
+        {"url": "https://cdn.x/v1080.mp4", "protocol": "https", "vcodec": "avc1", "acodec": "none", "height": 1080},
+        {"url": "https://cdn.x/a.m4a", "protocol": "https", "vcodec": "none", "acodec": "mp4a"},
+        {"url": "https://cdn.x/master.m3u8", "protocol": "m3u8_native", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+        {"url": "https://cdn.x/v360.mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 360},
+    ]}
+    d = delivery.direct_link(info, "best")
+    assert d["height"] == 720 and d["ip_locked"] and 3500 < d["expires_in"] <= 3600  # not the video-only 1080p / HLS
+    assert delivery.direct_link(info, "480p")["height"] == 360
+    assert delivery.direct_link({"formats": info["formats"][1:4]}, "best") is None  # only separate streams / HLS
+    fb = {"formats": [{"url": "https://scontent.cdninstagram.com/v.mp4?oe=%X" % exp, "protocol": "https",
+                       "vcodec": "avc1", "acodec": "mp4a", "height": 1280}]}
+    assert 3500 < delivery.direct_link(fb)["expires_in"] <= 3600  # Instagram/Facebook hex expiry
+    assert delivery.height_of("h264 720x1280") == 1280 and delivery.height_of(None) == 0
+    plain = {"formats": [{"url": "https://site.example/clip.mp4", "protocol": "https", "ext": "mp4"}]}
+    assert delivery.direct_link(plain)["url"].endswith("clip.mp4")  # generic file: codecs unknown, still one file
+
+
+def test_direct_links_are_verified_before_offering(monkeypatch):
+    import http.server
+    import threading
+
+    import delivery
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/ok.mp4":
+                self.send_response(206)
+                self.send_header("Content-Type", "video/mp4")
+                self.end_headers()
+                self.wfile.write(b"\0\0\0\x18ftypmp42" + b"\0" * 100)
+            else:
+                self.send_response(403)
+                self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    monkeypatch.setitem(config.CFG, "allow_private_networks", True)
+    try:
+        assert delivery.verify_direct({"url": base + "/ok.mp4"})[0] is True
+        ok, why = delivery.verify_direct({"url": base + "/yt-like.mp4"})
+        assert ok is False and "403" in why
+    finally:
+        srv.shutdown()
+
+
+def test_cloud_delivery_explains_missing_setup(monkeypatch):
+    import delivery
+
+    monkeypatch.setitem(config.CFG, "cloud_remote", "")
+    ok, msg = delivery.cloud_ready()
+    assert not ok and "rclone config" in msg
+    with pytest.raises(RuntimeError):
+        delivery.cloud_upload(Path("x.mp4"))
+
+
 def test_ytdlp_is_only_called_from_the_shared_engine():
     """analyze_video and download_video must share one page reader and one file fetcher."""
     calls = {}
