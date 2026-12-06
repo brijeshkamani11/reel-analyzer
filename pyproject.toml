@@ -18,4 +18,5 @@ package = false  # plain scripts (server.py + modules), not an installable packa
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-timeout>=2.4.0",
 ]

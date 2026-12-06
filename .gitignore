@@ -22,3 +22,6 @@ models/
 
 # Docker data volume
 data/
+
+# Built skill package (attach to releases instead)
+dist/

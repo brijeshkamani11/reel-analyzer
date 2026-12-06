@@ -36,7 +36,7 @@ def _r(name, state, detail, why="", fix=""):
 
 
 def _run(cmd, timeout=30):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
+    return subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=timeout, errors="replace")
 
 
 # ---------------------------------------------------------------- individual checks
@@ -148,7 +148,7 @@ def check_gpu():
                   "Run: python install.py   (it detects your GPU and sets this up)")
     wav = HOME / "selftest_1s.wav"
     if not wav.exists():
-        _run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1",
+        _run([FFMPEG, "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1",
               "-c:a", "pcm_s16le", str(wav)])
     t = time.time()
     try:

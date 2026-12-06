@@ -36,6 +36,8 @@ DEFAULT_CONFIG = {
     "download_dir": "",  # empty = ~/Downloads/Reel Analyzer (or <data dir>/downloads in Docker)
     "download_max_gb": 4.0,  # refuse single files larger than this
     "download_link_hours": 24,  # lifetime of the /dl/... links given to remote users
+    "reuse_downloads": True,  # analyze_video reuses a full download of the same link instead of re-downloading
+    "reuse_analysis_copy": True,  # audio_only downloads come from the analyzed copy when available (instant)
     # "auto" = GPU (whisper.cpp) if installed, else CPU; "gpu" = try GPU, fall back to CPU; "cpu" = CPU only
     "engine": "auto",
     "whispercpp_exe": "",  # empty = auto-detect (see find_whispercpp)

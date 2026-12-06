@@ -24,6 +24,23 @@
 - Tests: 40 offline tests, including a generated out-of-sync video that gets repaired, redirect
   following on a local server, and page scanning
 
+**Skill, prompts, preferences, shared engine**
+- **One download engine** for analysis and downloads. `media.fetch_info` is the page reader (all sites:
+  redirects, page scan, impersonation, single-video pick, DRM/live/length checks), `media.get_caption` the
+  caption fetcher, and `media.fetch_files` the file fetcher (network retry, without-cookies retry, fallback
+  formats). yt-dlp is now called only from these, and a test enforces it.
+- **Reuse:**
+  - analyze reuses an existing full download,
+  - audio-only downloads extract from the analysis copy (~1 s),
+  - identical downloads are served from a persistent index
+- **`preferences` tool:** defaults for quality, container and audio format, plus summary language,
+  analysis focus and the size to confirm, kept on the server across chats
+- **MCP prompts:** *Analyze a video*, *Download a video*, *Extract audio*, *Fix the video connector*
+- **Claude skill** (`skills/reel-analyzer`): when to use each tool, what to ask, wording-to-option mapping,
+  progress etiquette, troubleshooting playbook, offline fallback
+- Live stream refusal moved into the shared reader (applies to analysis too)
+- 44 offline tests
+
 ## v0.2.0 — 2026-12-06 · First public release
 
 **Watching videos**

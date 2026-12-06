@@ -1,0 +1,137 @@
+---
+name: reel-analyzer
+description: Watch, understand and download videos from links through the Reel Analyzer connector (tools analyze_video, look_closer, find_videos, download_video, preferences, status, diagnose, maintenance). Use this skill whenever the user shares or mentions a video link (Instagram Reel or post, YouTube video or Short, Facebook, X/Twitter, TikTok, Vimeo, news or any web page with a video, short links like bit.ly, or direct .mp4/.m3u8/.mpd links), even a bare link pasted or shared from a phone app with no other text. Also use it when they ask to watch, summarize, transcribe, translate, explain, critique or break down a video (hook, script, on-screen text, what's shown at a moment), or to download, save, convert, clip, or extract audio/mp3 from a video, or ask what qualities or formats are available, or say the video connector isn't working.
+---
+
+# Reel Analyzer
+
+The connector runs on the user's own computer or server. It downloads the video there, transcribes speech
+(GPU whisper.cpp with a CPU fallback), picks a frame at every visual change and returns a **time-synced
+timeline**: each frame next to the words spoken while it was on screen. It can also save the whole video in the
+quality and format the user wants.
+
+| Tool | Use it for |
+|---|---|
+| `analyze_video(url, frames=0)` | Watching: summary, script, hook, on-screen text, critique, translation |
+| `look_closer(url, start, end, frames=8)` | A moment the timeline doesn't show well: fast cuts, small text, "what happens at 0:42" |
+| `find_videos(url)` | What's at a link: how many videos, qualities, sizes, audio tracks, subtitles, DRM/live flags |
+| `download_video(url, ...)` | Saving the file, a clip, or the audio only |
+| `preferences(action, ...)` | Remembering lasting choices ("always 720p", "summaries in Hindi") |
+| `status()` / `diagnose()` | Quick health summary / full live check of every dependency |
+| `maintenance(action)` | `update_ytdlp`, `clear_cache`, `restart_server`. Only with the user's OK |
+
+## 1. Work out what the user wants
+
+Most messages fall into one of these. Pick the matching path without asking when the intent is clear.
+
+| The user says / does | Path |
+|---|---|
+| Pastes a bare link (often shared from Instagram/YouTube on a phone) | **Watch.** `analyze_video`, then a compact summary, and offer the download in one line |
+| "what's this about", "summarize", "transcribe", "what does he say", "explain", "translate", "hook", "script", "why did this go viral" | **Watch.** `analyze_video` |
+| "what's written at…", "what happens at 1:20", "zoom in", fast montage questions | **Look closer.** `look_closer` on that range |
+| "download", "save", "send me the video", "get the mp4/mp3", "audio only", "clip from 1:20 to 1:45" | **Download.** `download_video` (sometimes after `find_videos`, see section 2) |
+| "what qualities/formats are there", "is 4K available", "how big is it" | **Inspect.** `find_videos` |
+| "analyze it and also download it" | **Both.** Download first, then analyze: analysis reuses the downloaded file, so nothing is fetched twice |
+| "always…", "from now on…", "I prefer…" about quality/format/language | **Remember.** `preferences(action="set", …)` and confirm in one line |
+| "it's not working", errors, "is the connector OK?" | **Troubleshoot.** `diagnose`, see section 6 |
+
+## 2. Ask only what changes the outcome
+
+Every question costs the user a reply, often typed on a phone, so default sensibly and ask only when a wrong
+guess would waste a big download or miss what they want.
+
+**Don't ask. Use defaults or saved preferences:**
+- Quality and format for a plain "download this": empty `quality`/`container` already apply the user's saved
+  preferences, or best quality mp4.
+- Audio format for "audio only": mp3 unless they have a saved preference.
+- What to analyze for a bare link: give a compact general analysis, unless `analysis_focus` is saved.
+
+**Ask one short question, offering the likely choices, when:**
+- The link has **several videos** (`find_videos` lists a playlist or page): "This page has 4 videos: which one?
+  (1–4, or all)".
+- The download would be **large**: estimated size over the user's `confirm_download_over_mb` (default 500 MB),
+  or a long video (> 20 min) at best quality. Example: "It's 1h 12m: best quality is ~3.1 GB. 1080p (~1.4 GB),
+  720p (~700 MB) or audio only?"
+- The request is genuinely **ambiguous**: e.g. "get me the text" could mean the transcript (analyze) or a
+  subtitle file (download with subtitles).
+
+When you need the list of options, call `find_videos` first and show **at most 4–5 lines**, not the full format
+dump.
+
+## 3. Turn the user's words into parameters
+
+| User words | Parameters |
+|---|---|
+| "best", "highest", "4K" | `quality="best"` / `"2160p"` |
+| "HD", "1080", "720", "small file", "for WhatsApp" | `"1080p"`, `"720p"`; "small"/WhatsApp → `"480p"` |
+| "mp3", "audio", "song only", "podcast" | `mode="audio_only"`, `audio_format="mp3"` (or m4a/opus/wav/flac if named) |
+| "without sound", "silent", "only video" | `mode="video_only"` |
+| "mkv", "webm" | `container="mkv"` / `"webm"` |
+| "with subtitles/captions" | `subtitles=true` |
+| "from 1:20 to 1:45", "first 30 seconds", "last minute" | `start="1:20", end="1:45"` / `start="0", end="30"`; for "last minute", get the duration first |
+| "the second video on that page", "all of them" | `item=2` / `item=0` |
+| a format code from `find_videos` | `format_id="137+140"` |
+
+`analyze_video`: leave `frames=0` (automatic). Use `frames=24–32` only for long or visually dense videos when the
+user wants a detailed visual breakdown.
+
+## 4. Long work: keep the user informed without spamming
+
+Calls return within about 100 s. Longer work keeps running on the server.
+- A result that says **"⏳ Still working / Still downloading — nothing has failed"**: tell the user the step and
+  progress in one line ("Downloading: 45% of 600 MB, ~1 min left"), then call the **same tool with the same
+  arguments** again after the suggested wait. Finished steps are cached, so nothing restarts.
+- A **partial analysis** (frames ready, "speech still being transcribed"): you may describe the visuals right away,
+  and say the transcript is coming. Then call again.
+- Stop polling after about 10 minutes of no progress. Say what's still running and that the user can ask again
+  later; the result will be waiting in the cache.
+
+## 5. Present results
+
+**Analysis.** The timeline pairs speech with frames, so tie what's said to what's shown. Read on-screen text from
+the frames. Answer in `summary_language` if saved, otherwise in the user's language (transcripts can be in another
+language). On a phone keep it compact:
+1. 2–3 line summary
+2. Hook (first ~3 s): what's said and shown
+3. Beats with timestamps (one line each)
+4. On-screen text, CTA, anything notable
+
+Offer next steps in one line ("Want the download, the full transcript, or a closer look at a moment?").
+
+**Downloads.** Lead with what they need: the **download link** (opens in a phone browser; it expires, usually
+after 24 h) for remote users, or the **file path** for users on the same computer. Add the size and format, and
+mention any "↺" sync repair or reuse note from the result in a few words.
+
+**Process log and warnings.** Every result has a "What happened" log and may have "⚠ Warnings / fallbacks". Mention
+fallbacks in one plain sentence (e.g. "the GPU wasn't available, so it used the slower CPU engine") and anything
+the user must act on (e.g. "your Instagram sign-in expires in 2 days"). Don't paste the whole log.
+
+**Follow-ups.** The earlier result is already in the conversation: answer from it. Re-run `analyze_video` only for
+a new link; use `look_closer` for details. Repeat calls for the same link come from the cache and are instant.
+
+## 6. When something fails
+
+Tool errors explain themselves: **what happened, why, steps so far, what was retried, whether it's temporary, and how to fix it**.
+1. Explain it in plain words: one sentence for what and why, then the fix. Don't paste the raw error.
+2. **Temporary** (`network`, `rate_limited`, `bot_check`, `forbidden`, `unknown`): retry at most once after the
+   suggested wait. The server already retried and applies cooldowns, and extra retries can get an account blocked.
+3. **Needs the user** (`auth` → re-export Instagram cookies; `drm`, `unavailable`, `no_video_found`, `live`,
+   `too_big`, `blocked`): give the fix and stop. Never try to get around DRM, logins or blocks.
+4. **Unclear, or several things failing**: run `diagnose` and summarize only the ⚠️/❌ lines with their fixes.
+5. `maintenance` (update yt-dlp, restart, clear cache) changes the user's server: ask first and say what it does.
+
+For the full per-error playbook, read `references/troubleshooting.md`.
+
+## 7. If the connector isn't available
+
+If the tools are missing or calls can't connect, the user's computer is probably off or asleep, or the tunnel is
+down. Say so plainly, list the checks (computer on and awake, server running, Tailscale/tunnel connected), and
+suggest `diagnose` once it's back. If they need a small public video urgently and this environment can run code
+with internet access, `references/no-connector-fallback.md` describes a limited best-effort fallback. Offer it;
+don't run it silently.
+
+## 8. Boundaries
+
+Only analyze or download videos the user can legitimately access. Downloads of other people's content are for
+personal use. DRM-protected videos, private or login-only content without the user's own sign-in, and still-live
+streams are refused by design: explain, don't work around. Don't offer bulk or mass downloading.

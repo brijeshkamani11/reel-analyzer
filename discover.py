@@ -115,8 +115,8 @@ def _fetch_html(url: str) -> str:
         return r.read(3_000_000).decode("utf-8", "replace")
 
 
-def _extract(url: str, impersonate: bool) -> dict:
-    opts = media.ydl_opts(True) | {"extract_flat": "in_playlist", "playlistend": MAX_ENTRIES}
+def _extract(url: str, impersonate: bool, base: dict | None = None) -> dict:
+    opts = (base or media.ydl_opts(True)) | {"extract_flat": "in_playlist", "playlistend": MAX_ENTRIES}
     if impersonate:
         from yt_dlp.networking.impersonate import ImpersonateTarget
         opts["impersonate"] = ImpersonateTarget()  # any available browser fingerprint
@@ -127,26 +127,37 @@ def _extract(url: str, impersonate: bool) -> dict:
 def extract_any(url: str, attempts: list[str]) -> tuple[dict, str]:
     """yt-dlp extraction with redirect resolution, page-scan fallback and impersonation.
     Returns (info, url_that_worked). Raises media.StageError with a classified failure."""
-    try:
-        final, chain = urlsafe.resolve(url)
-    except urlsafe.UnsafeURL as e:
-        raise media.StageError("input", health.Failure("blocked", str(e),
-                               "Use a public web link (not a local/private network address).", False,
-                               health.WHY.get("blocked", ""))) from None
+    if media.is_fast_path(url):  # Instagram/YouTube: no redirect probing (saves a request + rate limit)
+        final, chain = url.strip(), [url.strip()]
+    else:
+        try:
+            final, chain = urlsafe.resolve(url)
+        except urlsafe.UnsafeURL as e:
+            raise media.StageError("input", health.Failure("blocked", str(e),
+                                   "Use a public web link (not a local/private network address).", False,
+                                   health.WHY.get("blocked", ""))) from None
     if len(chain) > 1:
         attempts.append(f"Followed {len(chain) - 1} redirect(s): {' → '.join(c[:70] for c in chain)}")
     last = None
-    for imp in (False, True):
+    # 1) normal read, with media.robust's network retry and without-cookies retry
+    try:
+        info = media.robust(lambda o: _extract(final, False, o), [], "Reading the video page", attempts)
+        attempts.append(f"yt-dlp read the page: extractor {info.get('extractor_key') or info.get('extractor')}")
+        return info, final
+    except media.StageError as e:
+        last = e.failure
+    # 2) browser impersonation, for sites that block plain downloaders
+    if last.kind not in ("auth", "unavailable", "rate_limited", "bot_check", "drm", "live", "too_long"):
         try:
-            info = _extract(final, imp)
-            attempts.append(f"yt-dlp read the page{' (browser impersonation)' if imp else ''}: "
+            info = _extract(final, True)
+            attempts.append(f"yt-dlp read the page (browser impersonation): "
                             f"extractor {info.get('extractor_key') or info.get('extractor')}")
             return info, final
         except Exception as e:
             last = health.classify(e)
-            attempts.append(f"yt-dlp{' + impersonation' if imp else ''}: {last.kind}: {last.message[:120]}")
-            if last.kind in ("auth", "unavailable", "rate_limited", "bot_check") and not imp:
-                break
+            attempts.append(f"yt-dlp + impersonation: {last.kind}: {last.message[:120]}")
+    if media.is_fast_path(url) or last.kind in ("auth", "unavailable", "rate_limited", "bot_check"):
+        raise media.StageError("download", last, attempts)
     # Our own page scan for videos yt-dlp didn't see
     try:
         html = _fetch_html(final)
@@ -174,6 +185,30 @@ def extract_any(url: str, attempts: list[str]) -> tuple[dict, str]:
         "a login, it can't be downloaded. If it plays, copy the video's own link (right-click the "
         "video → Copy video address) or report the site in an issue.", False,
         health.WHY.get("no_video_found", "")), attempts)
+
+
+def unique_entries(info: dict) -> list[dict]:
+    """Playlist/page entries, with repeated references to the same file removed."""
+    out, seen = [], set()
+    for e in info.get("entries") or []:
+        k = e and (e.get("url") or e.get("webpage_url") or e.get("id"))
+        if e and k not in seen:
+            seen.add(k)
+            out.append(e)
+    return out
+
+
+def single_video(info: dict, attempts: list[str], notes: list[str], item: int = 1) -> dict:
+    """If the link is a page/playlist, fetch the full info of one video (default the first)."""
+    entries = unique_entries(info)
+    if not entries:
+        return info
+    if len(entries) > 1:
+        notes.append(f"This link has {len(entries)} videos; used #{item}. Use find_videos to list them.")
+    e = entries[min(max(item, 1), len(entries)) - 1]
+    sub, used = extract_any(e.get("url") or e.get("webpage_url"), attempts)
+    sub.setdefault("webpage_url", used)
+    return sub
 
 
 # ---------------------------------------------------------------- describing formats

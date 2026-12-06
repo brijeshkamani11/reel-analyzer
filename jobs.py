@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -147,48 +148,12 @@ class Job:
         t = time.time()
         try:
             self.stage = f"reading the {site} page"
-            if media.is_fast_path(self.url):
-                info, caption = media.fetch_info(self.url, want_captions, self.notes, self.attempts)
-            else:
-                import discover
-
-                info, used = discover.extract_any(self.url, self.attempts)
-                entries, seen = [], set()
-                for e in info.get("entries") or []:  # same file referenced twice counts once
-                    k = e and (e.get("url") or e.get("webpage_url"))
-                    if e and k not in seen:
-                        seen.add(k)
-                        entries.append(e)
-                if len(entries) == 1:
-                    info, used = discover.extract_any(entries[0].get("url") or entries[0].get("webpage_url"),
-                                                      self.attempts)
-                elif entries:  # page/playlist with several videos: analyze the first one
-                    first = entries[0].get("url") or entries[0].get("webpage_url")
-                    self.notes.append(f"This link has {len(entries)} videos; analyzed #1. Use find_videos to "
-                                      "list them and analyze_video on a specific one.")
-                    info, used = discover.extract_any(first, self.attempts)
-                info.setdefault("webpage_url", used)
-                if discover.is_drm(info):
-                    raise media.StageError("download", health.Failure(
-                        "drm", "The publisher encrypts this video with DRM.",
-                        "It can't be analyzed or downloaded with this tool.", False, health.WHY["drm"]),
-                        self.attempts)
-                caption = None
-                if want_captions and (c := media.pick_caption(info)):
-                    try:
-                        import urllib.request
-
-                        import urlsafe
-                        urlsafe.check_public(c[1])
-                        raw = urllib.request.urlopen(c[1], timeout=20).read().decode("utf-8", "replace")
-                        segs = media.parse_vtt(raw)
-                        caption = (c[0], segs) if segs else None
-                    except Exception:
-                        self.notes.append("Site captions couldn't be fetched; used speech recognition instead.")
+            # the shared page reader (same one download_video and find_videos use)
+            info, caption = media.fetch_info(self.url, want_captions, self.notes, self.attempts)
             self.info = {k: info.get(k) for k in INFO_KEYS}
             self.step(f"Read the {site} page ({cookies})", "ok", time.time() - t,
                       f"'{(info.get('title') or '')[:60]}', {fmt_ts(info.get('duration') or 0)}"
-                      + ("; YouTube captions found" if caption else ""))
+                      + ("; site captions found" if caption else ""))
         except media.StageError as e:
             return self._fail(e, f"Read the {site} page ({cookies})", time.time() - t)
         except Exception as e:  # unexpected error: still fail cleanly
@@ -197,15 +162,27 @@ class Job:
                               f"Read the {site} page", time.time() - t)
         t = time.time()
         try:
-            self.stage = "downloading the video"
-            self.video = media.download_video(info, self.url, self.dir, need_audio=caption is None,
-                                              notes=self.notes, attempts=self.attempts)
+            import downloads
+
+            existing = downloads.full_av_copy(self.url) if CFG.get("reuse_downloads", True) else None
+            if existing:
+                # A full video+audio download of this link already exists: use it, no second download.
+                self.video = self.dir / f"video{existing.suffix}"
+                try:
+                    os.link(existing, self.video)  # same drive: instant, no extra space
+                except OSError:
+                    shutil.copy2(existing, self.video)
+                self.step("Reused your downloaded file (no new download)", "ok", time.time() - t, existing.name[:80])
+            else:
+                self.stage = "downloading the video"
+                self.video = media.download_video(info, self.url, self.dir, need_audio=caption is None,
+                                                  notes=self.notes, attempts=self.attempts)
+                mb = self.video.stat().st_size / 1e6
+                fallback = any("fallback format" in n for n in self.notes)
+                self.step("Downloaded the video", "fallback" if fallback else "ok", time.time() - t,
+                          f"{mb:.1f} MB" + (" (video only; captions cover speech)" if caption else "")
+                          + ("; preferred format failed, used a fallback" if fallback else ""))
             self.duration = float(info.get("duration") or media.probe_duration(self.video))
-            mb = self.video.stat().st_size / 1e6
-            fallback = any("fallback format" in n for n in self.notes)
-            self.step("Downloaded the video", "fallback" if fallback else "ok", time.time() - t,
-                      f"{mb:.1f} MB" + (" (video only; captions cover speech)" if caption else "")
-                      + ("; preferred format failed, used a fallback" if fallback else ""))
             health.record("download", True)
             health.remember_ok_url(self.url)
         except media.StageError as e:

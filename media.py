@@ -165,77 +165,108 @@ def parse_vtt(text: str) -> list[Seg]:
     return out
 
 
-def fetch_info(url: str, want_captions: bool, notes: list[str],
-               attempts: list[str] | None = None) -> tuple[dict, tuple[str, list[Seg]] | None]:
-    attempts = attempts if attempts is not None else []
-    def call(opts):
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if info.get("_type") == "playlist" and info.get("entries"):
-                info = next(e for e in info["entries"] if e)
-            caption = None
-            if want_captions and (c := pick_caption(info)):
-                try:
-                    raw = ydl.urlopen(c[1]).read().decode("utf-8", "replace")
-                    segs = parse_vtt(raw)
-                    caption = (c[0], segs) if segs else None
-                except Exception as e:  # captions are optional: fall back to Whisper
-                    notes.append(f"YouTube captions couldn't be fetched ({health.classify(e).kind}); used speech recognition instead.")
-            return info, caption
+def get_caption(info: dict, notes: list[str]) -> tuple[str, list[Seg]] | None:
+    """The site's own captions (YouTube and others), if any. Optional: failures fall back to Whisper."""
+    c = pick_caption(info)
+    if not c:
+        return None
+    try:
+        import urlsafe
+        urlsafe.check_public(c[1])
+        with yt_dlp.YoutubeDL(ydl_opts(True)) as ydl:  # same cookies/headers as the page read
+            raw = ydl.urlopen(c[1]).read().decode("utf-8", "replace")
+        segs = parse_vtt(raw)
+        return (c[0], segs) if segs else None
+    except Exception as e:
+        notes.append(f"Site captions couldn't be fetched ({health.classify(e).kind}); used speech recognition instead.")
+        return None
 
-    info, caption = robust(call, notes, "Reading the video page", attempts)
+
+def fetch_info(url: str, want_captions: bool, notes: list[str],
+               attempts: list[str] | None = None, item: int = 1) -> tuple[dict, tuple[str, list[Seg]] | None]:
+    """THE page reader for every site (used by analyze_video, download_video, find_videos, diagnose):
+    redirects + page scan + impersonation (discover.extract_any), one video picked when a page has
+    several, DRM/live/length checks, and the site's captions when wanted."""
+    import discover
+
+    attempts = attempts if attempts is not None else []
+    info, used = discover.extract_any(url, attempts)
+    info = discover.single_video(info, attempts, notes, item)
+    info.setdefault("webpage_url", used)
+    if info.get("is_live"):
+        raise StageError("download", health.Failure(
+            "live", "This is a live stream that is still broadcasting.",
+            "Wait until the stream ends, then use the replay link.", True, health.WHY["live"]), attempts)
+    if discover.is_drm(info):
+        raise StageError("download", health.Failure(
+            "drm", "The publisher encrypts this video with DRM.",
+            "It can't be analyzed or downloaded with this tool; use the publisher's own app.", False,
+            health.WHY["drm"]), attempts)
     dur = info.get("duration") or 0
     if dur and dur > CFG["max_duration_seconds"]:
         raise StageError("download", health.classify(
             f"Video is {fmt_ts(dur)} long; the limit is {fmt_ts(CFG['max_duration_seconds'])}."), attempts)
+    caption = get_caption(info, notes) if want_captions else None
     return info, caption
+
+
+def fetch_files(target: str, formats: list[tuple[str, list[str]]], extra: dict, notes: list[str],
+                attempts: list[str], label: str) -> list[Path]:
+    """THE file fetcher (used by analyze_video and download_video). Tries each (format, sort) in order;
+    each try gets robust()'s network retry and without-cookies retry. Returns the final files
+    (after merging/converting)."""
+    last: StageError | None = None
+    for i, (fmt, sort) in enumerate(formats):
+        finals: list[str] = []
+
+        def call(opts, fmt=fmt, sort=sort):
+            finals.clear()
+            o = opts | extra | {"format": fmt, "post_hooks": [finals.append]}
+            if sort:
+                o["format_sort"] = sort
+            with yt_dlp.YoutubeDL(o) as ydl:
+                ydl.download([target])
+            files = [Path(p) for p in finals if Path(p).is_file()]
+            if not files:
+                raise RuntimeError("Download produced no file (it may be larger than download_max_gb).")
+            return files
+
+        tag = f" (format option {i + 1} of {len(formats)})" if len(formats) > 1 else ""
+        try:
+            files = robust(call, notes, label + tag, attempts)
+            if i:
+                notes.append(f"Preferred format failed; used fallback format #{i + 1} ({fmt}).")
+            return files
+        except StageError as e:
+            last = e
+            if e.failure.kind not in ("extractor_broken", "unknown"):
+                break  # auth/unavailable/rate limits won't be fixed by another format
+            if i + 1 < len(formats):
+                attempts.append("→ trying a different format")
+    raise last  # type: ignore[misc]
 
 
 def download_video(info: dict, url: str, workdir: Path, need_audio: bool, notes: list[str],
                    attempts: list[str] | None = None) -> Path:
-    attempts = attempts if attempts is not None else []
-    target = info.get("webpage_url") or url
-    # "res" is the SHORT side, so this works for portrait reels too: ~720p, modest bitrate.
+    """analyze_video's preset for fetch_files: a light copy (~720p, modest bitrate) for watching."""
+    for old in workdir.glob("video.*"):
+        old.unlink(missing_ok=True)
+    # "res" is the SHORT side, so this works for portrait reels too.
     formats = [
         ("bv*+ba/b" if need_audio else "bv*/b", ["res:720", "br:600"]),
         ("b", ["res:720"]),  # single progressive file
         ("bv*+ba/b", []),  # anything at all
     ]
-    last: StageError | None = None
-    for i, (fmt, sort) in enumerate(formats):
-        for old in workdir.glob("video.*"):
-            old.unlink(missing_ok=True)
-
-        def call(opts, fmt=fmt, sort=sort):
-            opts |= {"format": fmt, "merge_output_format": "mp4",
-                     "outtmpl": str(workdir / "video.%(ext)s")}
-            if sort:
-                opts["format_sort"] = sort
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([target])
-            files = [p for p in workdir.glob("video.*") if not p.name.endswith((".part", ".ytdl"))]
-            if not files:
-                raise RuntimeError("Download produced no file.")
-            return files[0]
-
-        try:
-            path = robust(call, notes, f"Downloading the video (format option {i + 1} of {len(formats)})", attempts)
-            if i:
-                notes.append(f"Preferred video format failed; used fallback format #{i + 1}.")
-            return path
-        except StageError as e:
-            last = e
-            if e.failure.kind not in ("extractor_broken", "unknown"):
-                break  # auth/unavailable/rate limits won't be fixed by another format
-            attempts.append("→ trying a different video format")
-    raise last  # type: ignore[misc]
+    extra = {"merge_output_format": "mp4", "outtmpl": str(workdir / "video.%(ext)s")}
+    return fetch_files(info.get("webpage_url") or url, formats, extra, notes,
+                       attempts if attempts is not None else [], "Downloading the video")[0]
 
 
 def probe_duration(path: Path) -> float:
     try:
         out = subprocess.run(
             [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60,
         )
         return float(out.stdout.strip() or 0)
     except Exception:
@@ -271,8 +302,8 @@ def gpu_available() -> bool:
 def _wav(path: Path) -> Path:
     wav = path.with_name("audio.wav")
     if not wav.exists():
-        subprocess.run([FFMPEG, "-v", "error", "-y", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
-                        "-c:a", "pcm_s16le", str(wav)], capture_output=True, timeout=600, check=True)
+        subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+                        "-c:a", "pcm_s16le", str(wav)], capture_output=True, stdin=subprocess.DEVNULL, timeout=600, check=True)
     return wav
 
 
@@ -288,7 +319,7 @@ def transcribe_gpu(path: Path, duration: float) -> tuple[list[Seg], str]:
         cmd.append("-nf")
     timeout = max(120.0, duration * float(CFG.get("gpu_timeout_factor", 2.0)))
     with _gpu_lock:
-        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout)
     out = base.with_suffix(".json")
     if r.returncode != 0 or not out.exists():
         raise RuntimeError(f"whisper.cpp exited {r.returncode}: {r.stderr.decode('utf-8', 'replace')[-400:]}")
@@ -308,8 +339,8 @@ def transcribe_gpu(path: Path, duration: float) -> tuple[list[Seg], str]:
 def transcribe_cpu(path: Path) -> tuple[list[Seg], str]:
     import numpy as np
 
-    out = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
-                          "-f", "s16le", "-"], capture_output=True, timeout=600, check=True)
+    out = subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+                          "-f", "s16le", "-"], capture_output=True, stdin=subprocess.DEVNULL, timeout=600, check=True)
     audio = np.frombuffer(out.stdout, np.int16).astype(np.float32) / 32768.0
     if audio.size < 1600:
         return [], "n/a (no audio track)"
@@ -367,9 +398,9 @@ def visual_signal(path: Path, cache: Path):
     npy = cache / f"thumbs_{fps:g}.npy"
     if npy.exists():
         return np.load(npy), fps
-    r = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-an",
+    r = subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-i", str(path), "-an",
                         "-vf", f"fps={fps},scale=32:32,format=gray", "-f", "rawvideo", "-"],
-                       capture_output=True, timeout=900)
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=900)
     n = len(r.stdout) // 1024
     if n == 0:
         raise RuntimeError(f"no frames decoded: {r.stderr.decode('utf-8', 'replace')[-300:]}")
@@ -455,8 +486,8 @@ def still(path: Path, t: float, cache: Path, side: int | None = None) -> Path | 
         return jpg
     scale = f"scale='if(gt(iw,ih),{side},-2)':'if(gt(iw,ih),-2,{side})'"
     for seek in (t, max(0.0, t - 0.5)):  # retry slightly earlier (seeking past the last frame)
-        subprocess.run([FFMPEG, "-v", "error", "-ss", f"{seek:.3f}", "-i", str(path), "-frames:v", "1",
-                        "-vf", scale, "-q:v", "4", "-y", str(jpg)], capture_output=True, timeout=60)
+        subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-ss", f"{seek:.3f}", "-i", str(path), "-frames:v", "1",
+                        "-vf", scale, "-q:v", "4", "-y", str(jpg)], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
         if jpg.exists() and jpg.stat().st_size > 0:
             return jpg
     return None

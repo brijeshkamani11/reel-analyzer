@@ -78,16 +78,18 @@ def ydl_options(o: dict, outdir: Path) -> dict:
             fmt = "bv*+ba/b"
     if o["mode"] != "audio_only" and o["container"] == "mp4":
         sort = [f"res:{h}" if h else "res", "ext:mp4:m4a"]  # prefer streams that fit mp4 without re-encoding
-    y = media.ydl_opts(True) | {
+    y = {  # base options (cookies, Node, retries) are added by media.fetch_files
         "format": fmt,
         "outtmpl": str(outdir / "%(title).90B [%(id)s].%(ext)s"),
         "windowsfilenames": True,
         "concurrent_fragment_downloads": 4,  # HLS/DASH chunks in parallel
         "fixup": "detect_or_warn",
         "max_filesize": int(float(CFG.get("download_max_gb", 4)) * 1e9),
-        "playlist_items": str(o["item"]) if o["item"] >= 1 else f"1:{discover.MAX_ENTRIES}",
         "postprocessors": pp,
     }
+    if o["item"] == 0:  # every video on a page/playlist
+        y["playlist_items"] = f"1:{discover.MAX_ENTRIES}"
+        y["noplaylist"] = False
     if sort:
         y["format_sort"] = sort
     if o["mode"] != "audio_only" and o["container"] != "auto":
@@ -111,7 +113,7 @@ def probe(path: Path) -> dict:
     r = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
                         "stream=index,codec_type,codec_name,start_time,duration,width,height,r_frame_rate:"
                         "format=duration,size", "-of", "json", str(path)],
-                       capture_output=True, text=True, timeout=120)
+                       capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)
     return json.loads(r.stdout or "{}")
 
 
@@ -151,8 +153,8 @@ def fix_sync(path: Path, log_: list[str]) -> dict:
     rep = sync_report(path)
     for label, args in tries:
         tmp = path.with_name(path.stem + ".fix" + path.suffix)
-        r = subprocess.run([FFMPEG, "-v", "error", "-y", "-i", str(path), *args, str(tmp)],
-                           capture_output=True, text=True, timeout=3600)
+        r = subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", "-i", str(path), *args, str(tmp)],
+                           capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=3600)
         if r.returncode or not tmp.exists():
             tmp.unlink(missing_ok=True)
             log_.append(f"↺ Sync repair '{label}' failed: {r.stderr[-160:]}")
@@ -197,6 +199,89 @@ def resolve_link(lid: str) -> Path | None:
     return p if p.is_file() else None
 
 
+# ---------------------------------------------------------------- reuse (shared with analyze_video)
+
+_index_lock = threading.Lock()
+INDEX = HOME / "download_index.json"
+
+
+def video_key(url: str) -> str:
+    import jobs
+    return jobs.video_key(url)
+
+
+def _load_index() -> dict:
+    try:
+        return json.loads(INDEX.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def remember(url: str, opts: dict, files: list[dict], title: str) -> None:
+    with _index_lock:
+        idx = _load_index()
+        entries = [e for e in idx.get(video_key(url), []) if e["opts"] != opts]
+        entries.append({"opts": opts, "title": title, "created": time.time(),
+                        "files": [{"path": f["path"], "sync": f["sync"]} for f in files]})
+        idx[video_key(url)] = entries[-10:]
+        INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+
+
+def previous_downloads(url: str) -> list[dict]:
+    """Earlier downloads of this video whose files still exist (newest first)."""
+    out = []
+    for e in reversed(_load_index().get(video_key(url), [])):
+        if e["files"] and all(Path(f["path"]).is_file() for f in e["files"]):
+            out.append(e)
+    return out
+
+
+def full_av_copy(url: str) -> Path | None:
+    """An earlier full (not clipped) video+audio download, usable by analyze_video."""
+    for e in previous_downloads(url):
+        o = e["opts"]
+        if o.get("mode") == "video+audio" and o.get("start") is None and o.get("end") is None \
+                and len(e["files"]) == 1 and e["files"][0]["sync"].get("has_audio"):
+            return Path(e["files"][0]["path"])
+    return None
+
+
+def analysis_copy(url: str) -> tuple[Path, str] | None:
+    """The video analyze_video already downloaded for this link (cache), with its title."""
+    from config import CACHE_DIR
+    try:
+        meta = json.loads((CACHE_DIR / video_key(url) / "meta.json").read_text(encoding="utf-8"))
+        p = CACHE_DIR / video_key(url) / meta["video"]
+        return (p, meta["info"].get("title") or p.stem) if p.is_file() else None
+    except Exception:
+        return None
+
+
+def _safe_name(title: str) -> str:
+    bad = '<>:"/\\|?*\n\r\t'
+    return "".join("_" if c in bad else c for c in title)[:90].strip() or "video"
+
+
+def audio_from_copy(src: Path, title: str, o: dict, outdir: Path) -> Path:
+    """Extract (and optionally clip) audio from a local file with ffmpeg."""
+    from config import parse_time
+    ext = {"best": "m4a", "mp3": "mp3", "m4a": "m4a", "opus": "opus", "wav": "wav", "flac": "flac"}[o["audio_format"]]
+    codec = {"mp3": ["-c:a", "libmp3lame", "-q:a", "2"], "m4a": ["-c:a", "aac", "-b:a", "192k"],
+             "opus": ["-c:a", "libopus", "-b:a", "128k"], "wav": ["-c:a", "pcm_s16le"],
+             "flac": ["-c:a", "flac"]}[ext]
+    clip = []
+    if o.get("start") is not None:
+        clip += ["-ss", str(parse_time(o["start"]))]
+    if o.get("end") is not None:
+        clip += ["-to", str(parse_time(o["end"]))]
+    out = outdir / f"{_safe_name(title)}.{ext}"
+    r = subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", *clip, "-i", str(src), "-vn", *codec, str(out)],
+                       capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=1800)
+    if r.returncode or not out.exists():
+        raise RuntimeError(f"ffmpeg audio extraction failed: {r.stderr[-200:]}")
+    return out
+
+
 # ---------------------------------------------------------------- jobs
 
 class DownloadJob:
@@ -226,38 +311,52 @@ class DownloadJob:
         elif d.get("status") == "finished":
             self.progress = "download finished; merging/converting"
 
+    def _finish_local(self, path: Path, note: str) -> None:
+        rep = sync_report(path)
+        self.files.append({"path": str(path), "size": path.stat().st_size, "sync": rep, "link": make_link(path)})
+        self.log.append(note)
+        remember(self.url, self.opts, self.files, self.title)
+        health.record("download_file", True, f"{self.title[:60]} (reused)")
+        self.stage = "done"
+
     def run(self) -> None:
         t0 = time.time()
         try:
+            # Reuse: audio-only requests can be served from the copy analyze_video already has.
+            if self.opts["mode"] == "audio_only" and not self.opts["format_id"] and CFG.get("reuse_analysis_copy", True):
+                cached = analysis_copy(self.url)
+                if cached and sync_report(cached[0])["has_audio"]:
+                    self.title = cached[1]
+                    self.stage = "extracting audio from the analyzed copy"
+                    out = audio_from_copy(cached[0], self.title, self.opts, self.dir)
+                    return self._finish_local(out, f"✓ Reused the copy from your earlier analysis: no new download "
+                                                   f"({time.time() - t0:.1f}s). Its audio may be a lower bitrate than "
+                                                   "the best available; ask again with format_id for maximum quality.")
             self.stage = "finding the video"
-            info, use_url = discover.extract_any(self.url, self.attempts)
+            notes: list[str] = []
+            if self.opts["item"] == 0:  # every video on the page/playlist
+                info, target = discover.extract_any(self.url, self.attempts)
+            else:  # the shared page reader (same as analyze_video): one video, DRM/live/length checks
+                info, _ = media.fetch_info(self.url, False, notes, self.attempts, item=self.opts["item"])
+                target = info["webpage_url"]
             self.title = info.get("title") or ""
-            if info.get("is_live"):
-                raise media.StageError("download", health.Failure(
-                    "live", "This is a live stream that is still broadcasting.",
-                    "Wait until the stream ends, then download the replay.", True, health.WHY.get("live", "")))
-            if discover.is_drm(info):
-                raise media.StageError("download", health.Failure(
-                    "drm", "The publisher encrypts this video with DRM.",
-                    "It can't be downloaded with this tool; use the publisher's own app/offline feature.",
-                    False, health.WHY.get("drm", "")))
             for a in self.attempts:  # show the notable discovery steps (redirects, page-scan finds)
                 if a.startswith(("Followed", "Video found via")):
                     self.log.append(f"✓ {a[:200]}")
             self.log.append(f"✓ Found: '{self.title[:70]}' via {info.get('extractor_key') or info.get('extractor')}"
                             f" ({time.time() - t0:.1f}s)")
             self.stage = "downloading"
-            finals: list[str] = []
-            y = ydl_options(self.opts, self.dir) | {
-                "progress_hooks": [self._hook],
-                "post_hooks": [lambda p: finals.append(p)],
-            }
+            y = ydl_options(self.opts, self.dir)
+            fmt, sort = y.pop("format"), y.pop("format_sort", [])
+            formats = [(fmt, sort)]
+            if not self.opts["format_id"] and self.opts["mode"] == "video+audio":
+                h = QUALITIES.get(self.opts["quality"])
+                formats.append((f"b[height<={h}]/b" if h else "b", []))  # single-file fallback
             t1 = time.time()
-            with yt_dlp.YoutubeDL(y) as ydl:
-                ret = ydl.download([info.get("webpage_url") or use_url])
-            if not finals:
-                raise RuntimeError(f"yt-dlp finished (code {ret}) but produced no file; it may exceed "
-                                   f"download_max_gb ({CFG.get('download_max_gb', 4)} GB)")
+            # the shared file fetcher (same as analyze_video): retries, without-cookies retry, format fallback
+            finals = media.fetch_files(target, formats, y | {"progress_hooks": [self._hook]}, notes,
+                                       self.attempts, "Downloading")
+            self.log += [f"↺ {n}" for n in notes]
             self.log.append(f"✓ Downloaded {len(finals)} file(s) ({time.time() - t1:.1f}s)")
             self.stage = "checking audio/video sync"
             for p in finals:
@@ -272,6 +371,7 @@ class DownloadJob:
             if both:
                 self.log.append(("✓" if ok else "⚠") + " Audio/video sync verified" +
                                 ("" if ok else " (see warnings)"))
+            remember(self.url, self.opts, self.files, self.title)
             health.record("download_file", True, f"{self.title[:60]}")
             self.stage = "done"
         except media.StageError as e:
@@ -310,6 +410,20 @@ def get_job(url: str, opts: dict, before_new=None) -> DownloadJob:
             if j.error is None and j.files and not all(Path(f["path"]).exists() for f in j.files):
                 pass  # files were deleted: download again
             else:
+                return j
+        # Same video + same options downloaded before (even before a restart) and still on disk: reuse.
+        for e in previous_downloads(url):
+            if e["opts"] == opts:
+                j = DownloadJob(url, opts, key)
+                j.title = e["title"]
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["created"]))
+                for f in e["files"]:
+                    p = Path(f["path"])
+                    j.files.append({"path": str(p), "size": p.stat().st_size, "sync": f["sync"], "link": make_link(p)})
+                j.log.append(f"✓ Already downloaded on {when} with the same options: reused, no new download")
+                j.stage, j.finished = "done", time.time()
+                j.done.set()
+                _jobs[key] = j
                 return j
         if before_new:
             before_new()

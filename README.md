@@ -183,6 +183,7 @@ directly. Chrome/Edge direct reading usually fails on Windows because of cookie 
 |---|---|
 | `analyze_video(url, frames=0, prefer_captions=True)` | Time-synced timeline: a frame per visual change and the speech heard during it. `frames=0` = automatic (16 for reels, 20 up to 10 min, 24 longer; max 32) |
 | `look_closer(url, start, end, frames=8)` | Up to 16 sharper (1024 px) frames plus the exact speech for any time range: "what flashes at 0:39?", small on-screen text |
+| `preferences(action, ...)` | Remembers lasting choices on the server: default quality, container, audio format, summary language, analysis focus, size to confirm before downloading |
 | `find_videos(url)` | Lists every video at a link (page, playlist, short link, stream) with all qualities, codecs, audio tracks, subtitles and delivery type; flags DRM and live streams |
 | `download_video(url, quality, container, mode, audio_format, subtitles, start, end, item, format_id)` | Saves the full video (or a clip, or audio only) and verifies A/V sync. Returns the file path and an expiring link |
 | `status(check_url="")` | Quick health summary: engines, cookie expiry, yt-dlp age, cache, last ok/error of each stage, recent errors with fixes |
@@ -228,6 +229,33 @@ or *"what qualities are available?"*.
 - **Videos that need a login you haven't provided.**
 
 Only download videos you have the right to save.
+
+## Make Claude use it well: skill, prompts, preferences
+
+**Claude skill (recommended).** [`skills/reel-analyzer/SKILL.md`](skills/reel-analyzer/SKILL.md) is a playbook
+Claude loads whenever you share a video link or mention watching or downloading one. It covers:
+- which tool fits the request,
+- when to just act and when to ask, with one short question,
+- how your words map to options ("for WhatsApp" → 480p, "song only" → mp3),
+- how to report progress without spamming,
+- a troubleshooting playbook, and what to do when the connector is offline.
+
+Install it in claude.ai under **Settings → Capabilities → Skills → Upload skill**. Upload a zip of the
+`skills/reel-analyzer` folder (releases from v0.3.0 will attach a ready `reel-analyzer.skill`). In Claude
+Code, copy the folder into `~/.claude/skills/`.
+
+**Prompts (shortcuts).** The connector offers ready-made prompts in Claude's connector menu:
+*Analyze a video*, *Download a video*, *Extract audio*, *Fix the video connector*.
+
+**Preferences.** Say "always download 720p mp4" or "summarize videos in Hindi" and Claude saves it with
+the `preferences` tool, on your server, so it applies in every chat. Empty download options use these defaults.
+
+**Shared engine and reuse.** Analysis and downloads use one engine: one page reader (redirects, page scan,
+impersonation, DRM/live checks), one caption fetcher and one file fetcher (retries, without-cookies
+retry, fallback formats). Nothing is fetched twice:
+- analyzing a link you already downloaded reuses that file,
+- asking for the audio of a video you analyzed extracts it from the analysis copy in about a second,
+- repeating a download with the same options returns the existing file.
 
 ## Keeping you informed
 

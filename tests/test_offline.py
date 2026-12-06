@@ -219,7 +219,85 @@ def test_stdio_mode_lists_all_tools():
             return sorted(t.name for t in (await c.list_tools()).tools)
 
     assert asyncio.run(go()) == ["analyze_video", "diagnose", "download_video", "find_videos",
-                                 "look_closer", "maintenance", "status"]
+                                 "look_closer", "maintenance", "preferences", "status"]
+
+
+def test_prompts_are_offered():
+    names = sorted(p.name for p in server.mcp._prompt_manager.list_prompts())
+    assert names == ["analyze_a_video", "download_a_video", "extract_audio", "fix_the_connector"]
+    text = server.analyze_a_video("https://youtu.be/x", focus="the hook")
+    assert "analyze" in text.lower() and "the hook" in text
+
+
+def test_preferences_persist_and_fill_download_defaults():
+    import asyncio
+
+    import prefs
+
+    asyncio.run(server.preferences("set", default_quality="720p", summary_language="Hindi"))
+    assert prefs.load()["default_quality"] == "720p"
+    assert "summary_language=Hindi" in prefs.summary()
+    with pytest.raises(Exception):
+        asyncio.run(server.preferences("set", default_quality="999p"))
+    asyncio.run(server.preferences("reset"))
+    assert prefs.load()["default_quality"] == ""
+
+
+def _make_av(path: Path, seconds: int = 3) -> Path:
+    subprocess.run([config.FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=size=160x120:rate=25:duration={seconds}",
+                    "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}", "-c:v", "libx264", "-preset",
+                    "ultrafast", "-c:a", "aac", "-shortest", str(path)], check=True, capture_output=True)
+    return path
+
+
+def test_analyze_and_download_share_files(tmp_path, monkeypatch):
+    """download → analyze reuses the file; analyze → audio-only download extracts from the analyzed copy;
+    the same download twice is reused from the index (no network involved)."""
+    import downloads
+
+    monkeypatch.setitem(config.CFG, "download_dir", str(tmp_path / "dl"))
+    url = "https://www.youtube.com/watch?v=REUSEtest01"
+    # 1) a previous full video+audio download exists → analyze_video can reuse it
+    vid = _make_av(tmp_path / "full.mp4")
+    opts = downloads.normalize({})
+    downloads.remember(url, opts, [{"path": str(vid), "sync": downloads.sync_report(vid)}], "Test video")
+    assert downloads.full_av_copy(url) == vid
+    # 2) the same download again → reused instantly from the index
+    j = downloads.get_job(url, opts)
+    assert j.done.is_set() and j.files[0]["path"] == str(vid) and "reused" in j.log[0]
+    # 3) an analyzed copy exists → audio-only comes from it without downloading
+    cache = config.CACHE_DIR / jobs.video_key(url)
+    cache.mkdir(parents=True, exist_ok=True)
+    _make_av(cache / "video.mp4")
+    (cache / "meta.json").write_text(json.dumps({"info": {"title": "Test video"}, "duration": 3,
+                                                 "video": "video.mp4", "created": time.time()}))
+    a = downloads.get_job(url, downloads.normalize({"mode": "audio_only", "audio_format": "mp3", "start": "1"}))
+    a.done.wait(60)
+    assert a.error is None, a.log
+    f = Path(a.files[0]["path"])
+    assert f.suffix == ".mp3" and f.stat().st_size > 1000
+    assert any("Reused the copy from your earlier analysis" in l for l in a.log)
+
+
+def test_child_processes_never_read_stdin():
+    """In --stdio mode stdin is the MCP channel: ffmpeg/ffprobe/whisper.cpp must not inherit it."""
+    import re
+
+    for py in ROOT.glob("*.py"):
+        src = py.read_text(encoding="utf-8")
+        assert not re.search(r'\[FFMPEG, (?!"-nostdin")', src), f"{py.name}: ffmpeg call without -nostdin"
+        assert not re.search(r"capture_output=True(?!, stdin=subprocess.DEVNULL)", src) or py.name == "install.py", \
+            f"{py.name}: subprocess call that inherits stdin"
+
+
+def test_ytdlp_is_only_called_from_the_shared_engine():
+    """analyze_video and download_video must share one page reader and one file fetcher."""
+    calls = {}
+    for py in ROOT.glob("*.py"):
+        n = py.read_text(encoding="utf-8").count("YoutubeDL(")
+        if n:
+            calls[py.name] = n
+    assert set(calls) == {"discover.py", "media.py"}, calls
 
 
 # ---------------------------------------------------------------- any-link video discovery + download

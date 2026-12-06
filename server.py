@@ -120,6 +120,10 @@ def header_lines(job: jobs.Job, extra: list[str]) -> list[str]:
         f"Upload date: {i.get('upload_date') or '-'}",
         f"Views/likes/comments: {i.get('view_count') or '-'} / {i.get('like_count') or '-'} / {i.get('comment_count') or '-'}",
     ]
+    import prefs
+
+    if prefs.summary():
+        lines.append(prefs.summary())
     warnings = list(dict.fromkeys(job.notes + health.proactive_warnings(job.url)))
     if job.transcript_error:
         f = job.transcript_error
@@ -172,7 +176,9 @@ mcp = MCPServer(
         "first if they haven't chosen a quality, show the options briefly, then download_video with "
         "their choices. Give them the download link (remote) or file path (local) from the result.\n"
         "Tools: analyze_video (watch), look_closer (zoom into a time range), find_videos (list videos + "
-        "formats at any link), download_video (save the file), status (quick health "
+        "formats at any link), download_video (save the file; empty quality/container use the user's "
+        "saved defaults), preferences (remember the user's lasting choices: call set when they say "
+        "'always…'/'from now on…'), status (quick health "
         "summary), diagnose (full live check of every dependency: Instagram, YouTube, GPU, CPU fallback, "
         "ffmpeg, Node, disk, cookies, Tailscale public access), maintenance (update_ytdlp / "
         "clear_cache / restart_server).\n"
@@ -332,8 +338,22 @@ async def find_videos(url: str) -> str:
         info, used = await anyio.to_thread.run_sync(discover.extract_any, url, attempts)
     except media.StageError as e:
         raise ToolError(failure_text(e.stage, e.failure, attempts=e.attempts or attempts))
+    import downloads
+    import prefs
+
     report = discover.describe(info, used)
-    return (f"{report}\n\nWhat happened ({time.time() - t0:.1f}s):\n" + "\n".join(f"  • {a}" for a in attempts))
+    prev = downloads.previous_downloads(url)
+    extra = []
+    if prev:
+        extra.append("Already downloaded before (reused instantly if asked again with the same options): "
+                     + "; ".join(f"{e['opts']['quality']} {e['opts']['mode']} → {Path(e['files'][0]['path']).name}"
+                                 for e in prev[:3]))
+    if downloads.analysis_copy(url):
+        extra.append("An analyzed copy exists: audio-only downloads can be extracted from it instantly.")
+    if prefs.summary():
+        extra.append(prefs.summary())
+    return (f"{report}\n" + ("\n" + "\n".join(extra) + "\n" if extra else "")
+            + f"\nWhat happened ({time.time() - t0:.1f}s):\n" + "\n".join(f"  • {a}" for a in attempts))
 
 
 @mcp.tool(
@@ -350,11 +370,17 @@ async def find_videos(url: str) -> str:
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
 )
-async def download_video(url: str, quality: str = "best", container: str = "mp4", mode: str = "video+audio",
+async def download_video(url: str, quality: str = "", container: str = "", mode: str = "video+audio",
                          audio_format: str = "", subtitles: bool = False, start: str = "", end: str = "",
                          item: int = 1, format_id: str = "", ctx: Context = None) -> str:
     import downloads
+    import prefs
 
+    p = prefs.load()  # empty options fall back to the user's saved defaults
+    quality = quality or p["default_quality"] or "best"
+    container = container or p["default_container"] or "mp4"
+    if mode == "audio_only":
+        audio_format = audio_format or p["default_audio_format"] or "mp3"
     try:
         media.validate_url(url)
         opts = downloads.normalize({"quality": quality, "container": container, "mode": mode,
@@ -399,6 +425,77 @@ async def download_video(url: str, quality: str = "best", container: str = "mp4"
         + (" and give them the download link (it opens in a phone browser; it expires)." if base else ".")
         + (" Mention the sync/repair notes above." if warn else ""),
     ])
+
+
+@mcp.tool(
+    title="Preferences",
+    description=(
+        "Remember the user's choices across chats (stored on their server). action: get | set | reset. "
+        "For set, pass only what changes: default_quality (e.g. 720p), default_container (mp4/mkv/webm), "
+        "default_audio_format (mp3/m4a/...), summary_language (answer language for video summaries), "
+        "analysis_focus (what they usually want from an analysis), confirm_download_over_mb, notes. "
+        "Call set when the user states a lasting preference ('always 720p', 'summaries in Hindi')."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+async def preferences(action: str = "get", default_quality: str | None = None, default_container: str | None = None,
+                      default_audio_format: str | None = None, summary_language: str | None = None,
+                      analysis_focus: str | None = None, confirm_download_over_mb: int | None = None,
+                      notes: str | None = None) -> str:
+    import downloads
+    import prefs
+
+    action = action.strip().lower()
+    if action == "reset":
+        return "Preferences reset to defaults:\n" + json.dumps(prefs.reset(), indent=2)
+    if action == "set":
+        try:
+            if default_quality:
+                downloads.normalize({"quality": default_quality})
+            if default_container:
+                downloads.normalize({"container": default_container})
+            if default_audio_format:
+                downloads.normalize({"mode": "audio_only", "audio_format": default_audio_format})
+        except ValueError as e:
+            raise ToolError(f"❌ Invalid preference: {e}")
+        new = prefs.update({"default_quality": default_quality, "default_container": default_container,
+                            "default_audio_format": default_audio_format, "summary_language": summary_language,
+                            "analysis_focus": analysis_focus, "confirm_download_over_mb": confirm_download_over_mb,
+                            "notes": notes})
+        return "Saved. Current preferences:\n" + json.dumps(new, indent=2, ensure_ascii=False)
+    return "Current preferences:\n" + json.dumps(prefs.load(), indent=2, ensure_ascii=False)
+
+
+# ================================================================ prompts (shortcuts in Claude's "+" / connector menu)
+
+@mcp.prompt(title="Analyze a video", description="Watch a video link and explain it (speech + visuals in sync)")
+def analyze_a_video(url: str, focus: str = "") -> str:
+    return (f"Watch this video with the reel-analyzer tools: {url}\n"
+            + (f"What I want from it: {focus}\n" if focus else
+               "Give me: a 2-3 line summary, the hook (first 3 seconds), what's said vs. what's shown "
+               "(key on-screen text), the structure/beats with timestamps, and the call to action.\n")
+            + "Use look_closer if a moment needs a sharper look. Mention any warnings or fallbacks briefly.")
+
+
+@mcp.prompt(title="Download a video", description="Save a video from any link, choosing quality/format")
+def download_a_video(url: str, wishes: str = "") -> str:
+    return (f"Download this video with the reel-analyzer tools: {url}\n"
+            + (f"My wishes: {wishes}\n" if wishes else
+               "Use my saved preferences if I have any; otherwise the best quality as mp4.\n")
+            + "If the choice isn't obvious or the file looks large, call find_videos first and show me the "
+              "options in one short list. Then download_video and give me the download link or file path.")
+
+
+@mcp.prompt(title="Extract audio", description="Save only the audio of a video as mp3/m4a/...")
+def extract_audio(url: str, audio_format: str = "mp3", clip: str = "") -> str:
+    return (f"Extract the audio from {url} as {audio_format} using download_video with mode=audio_only"
+            + (f", only the part {clip} (use start/end)" if clip else "") + ". Then give me the link or path.")
+
+
+@mcp.prompt(title="Fix the video connector", description="Check what's wrong and how to fix it")
+def fix_the_connector() -> str:
+    return ("Run diagnose on the reel-analyzer connector. Tell me in plain words what's OK, what's broken, why "
+            "it matters and the exact fix. If a maintenance action would fix it, ask me before running it.")
 
 
 @mcp.tool(
@@ -494,10 +591,10 @@ async def maintenance(action: str) -> str:
         def run():
             cwd = Path(__file__).parent
             r1 = subprocess.run([uv, "lock", "--upgrade-package", "yt-dlp", "--upgrade-package", "yt-dlp-ejs"],
-                                cwd=cwd, capture_output=True, text=True, timeout=300)
-            r2 = subprocess.run([uv, "sync"], cwd=cwd, capture_output=True, text=True, timeout=600)
+                                cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=300)
+            r2 = subprocess.run([uv, "sync"], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=600)
             ver = subprocess.run([sys.executable, "-c", "import yt_dlp.version as v; print(v.__version__)"],
-                                 capture_output=True, text=True, timeout=60)
+                                 capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60)
             return r1, r2, ver.stdout.strip()
 
         r1, r2, after = await anyio.to_thread.run_sync(run)
