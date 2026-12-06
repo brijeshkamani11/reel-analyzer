@@ -1,0 +1,15 @@
+[project]
+name = "reel-analyzer"
+version = "0.2.0"
+description = "MCP connector that lets Claude watch Instagram Reels and YouTube videos: GPU speech transcription plus time-synced visual timeline."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "mcp[cli]>=2.3.0",
+    "uvicorn>=0.55.0",
+    "yt-dlp[default]>=2026.12.6",
+]
+
+[tool.uv]
+package = false  # plain scripts (server.py + modules), not an installable package

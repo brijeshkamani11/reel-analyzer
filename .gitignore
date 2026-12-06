@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Never commit secrets or personal data (these normally live in %USERPROFILE%\.reel-analyzer\)
+config.json
+*cookies*.txt
+health.json
+*.log
+*.log.old
+
+# Media / caches
+cache/
+models/
+*.mp4
+*.webm
+*.m4a
+*.wav
+*.jpg
+*.npy
