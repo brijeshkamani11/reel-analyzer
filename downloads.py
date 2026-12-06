@@ -142,19 +142,34 @@ def sync_report(path: Path) -> dict:
 
 
 def fix_sync(path: Path, log_: list[str]) -> dict:
-    """Try a lossless re-timestamp first, then resample audio to the video clock."""
-    tries = [
-        ("re-timestamped (lossless)", ["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero",
-                                       "-fflags", "+genpts"]),
-        ("audio re-synced to video (audio re-encoded)", ["-map", "0", "-c:v", "copy", "-c:s", "copy",
+    """Repair an audio/video offset, cheapest and most portable approach first:
+    1. shift the audio by the measured offset (lossless remux with -itsoffset)
+    2. regenerate timestamps (lossless)
+    3. resample the audio to the video clock (audio re-encoded)
+    Every attempt has a time limit, so a stuck ffmpeg (seen with some ffmpeg builds) can't hang the job."""
+    rep = sync_report(path)
+    src = str(path)
+    tries = []
+    if rep["offset"]:
+        tries.append(("audio shifted by the measured offset (lossless)",
+                      ["-i", src, "-itsoffset", f"{-rep['offset']:.3f}", "-i", src,
+                       "-map", "0:v", "-map", "1:a", "-map", "0:s?", "-c", "copy"]))
+    tries += [
+        ("re-timestamped (lossless)", ["-i", src, "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"]),
+        ("audio re-synced to video (audio re-encoded)", ["-i", src, "-map", "0", "-c:v", "copy", "-c:s", "copy",
                                                          "-af", "aresample=async=1:first_pts=0",
                                                          "-c:a", "aac", "-b:a", "192k"]),
     ]
-    rep = sync_report(path)
+    limit = max(60.0, 6 * (rep.get("duration") or 60) + 30)  # seconds per attempt
     for label, args in tries:
         tmp = path.with_name(path.stem + ".fix" + path.suffix)
-        r = subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", "-i", str(path), *args, str(tmp)],
-                           capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=3600)
+        try:
+            r = subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", *args, str(tmp)],
+                               capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=limit)
+        except subprocess.TimeoutExpired:
+            tmp.unlink(missing_ok=True)
+            log_.append(f"↺ Sync repair '{label}' took over {int(limit)}s and was stopped; trying the next method")
+            continue
         if r.returncode or not tmp.exists():
             tmp.unlink(missing_ok=True)
             log_.append(f"↺ Sync repair '{label}' failed: {r.stderr[-160:]}")

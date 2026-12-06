@@ -25,6 +25,7 @@ jobs:
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
+      - run: ffmpeg -hide_banner -version
       - run: uv sync
       - run: uv run pytest -v --timeout=300 --durations=10
 
