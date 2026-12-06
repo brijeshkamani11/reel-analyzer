@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import bisect
 import hmac
+import shutil
 import json
 import logging
 import os
@@ -160,6 +161,22 @@ def build_timeline(shots: list[dict], segs: list | None, duration: float) -> lis
 
 # ================================================================ tools
 
+INTENT_MAP = """WHICH TOOL FOR WHAT (including follow-ups about a video handled earlier in the chat):
+- watch / summarize / explain / translate / hook / script → analyze_video(url)
+- what happens at 1:20 / small text / fast cuts → look_closer(url, start, end)
+- full transcript / exact words / subtitles (.srt) → get_transcript(url, format)
+- what qualities/sizes exist / is 4K there → find_videos(url)
+- download / save / mp4 / mp3 of a NEW video → download_video(url, ...)
+- Google Drive link / faster link / link expired or slow / send again / direct link → deliver(file_id|url, via)
+- smaller / for WhatsApp / cut a part / convert to mp3 / screenshot / GIF / remove sound / 720p version of a video already on the server → transform(file_id|url, action, ...) (no new download)
+- is it done? / what's on the server? / where's my file? / the one from before → my_files()
+- delete it / keep it longer / stop the download / forget that video → manage(action, file_id|url)
+- always 720p / summaries in Hindi / prefer Drive → preferences(action='set', ...)
+- broken / slow / errors → status() then diagnose(); fixes via maintenance() with the user's OK
+Videos and files live on the user's own server: Claude's other connectors (Google Drive, Gmail, uploads)
+CANNOT access them, so use deliver(via='cloud') for Drive and never tell the user it's impossible."""
+
+
 mcp = MCPServer(
     name="reel-analyzer",
     title="Reel Analyzer",
@@ -183,6 +200,7 @@ mcp = MCPServer(
         "summary), diagnose (full live check of every dependency: Instagram, YouTube, GPU, CPU fallback, "
         "ffmpeg, Node, disk, cookies, Tailscale public access), maintenance (update_ytdlp / "
         "clear_cache / restart_server).\n"
+        + INTENT_MAP + "\n"
         "FOLLOW-UPS: the conversation is ongoing. When the user refers to a video handled earlier ('give me "
         "a Drive link', 'the link is slow', 'send it again', 'now analyze it', 'just the audio', 'the one from "
         "before'), continue with THESE tools using the file_id/url from the earlier result: deliver() for "
@@ -516,19 +534,26 @@ def download_followups(url: str, fid: str, remote: bool) -> list[str]:
     lines = ["", "Follow-ups (use these Reel Analyzer tools; nothing is downloaded again):",
              f"- Google Drive link → deliver(file_id='{fid}', via='cloud')",
              f"- New/faster download link → deliver(file_id='{fid}', via='server') or via='direct'",
-             f"- Analyze/summarize this video → analyze_video(url='{url}') (reuses this file)",
-             f"- Audio only → download_video(url='{url}', mode='audio_only')",
+             f"- Smaller for WhatsApp → transform(file_id='{fid}', action='compress', target_mb=16)",
+             f"- Only a part → transform(file_id='{fid}', action='clip', start='1:00', end='1:30')",
+             f"- MP3 / screenshot / GIF / no sound → transform(file_id='{fid}', action='audio'|'frame'|'gif'|'mute')",
+             f"- Analyze/summarize → analyze_video(url='{url}') · full transcript/subtitles → get_transcript(url='{url}')",
+             f"- Delete now / keep longer → manage(file_id='{fid}', action='delete'|'keep')",
              "- What's on the server → my_files()",
              SERVER_FILES_NOTE]
-    return lines if remote else lines[:4] + lines[5:6]
+    return lines
 
 
 def analysis_followups(url: str) -> list[str]:
     return ["", "Follow-ups (use these Reel Analyzer tools):",
             f"- A moment in detail → look_closer(url='{url}', start, end)",
+            f"- Full transcript / subtitle file → get_transcript(url='{url}', format='text'|'srt')",
             f"- Save the video → download_video(url='{url}') (then deliver(...) for a Drive link)",
-            f"- Audio/MP3 → download_video(url='{url}', mode='audio_only') (instant from the analyzed copy)",
+            f"- MP3 / screenshot / GIF from this video → transform(url='{url}', action='audio'|'frame'|'gif') (no new download)",
             "- Follow-up questions keep the analysis cached; repeat calls are instant."]
+
+
+
 
 
 @mcp.tool(
@@ -619,6 +644,222 @@ async def deliver(file_id: str = "", url: str = "", via: str = "cloud") -> str:
     return "\n".join(head + dlv.describe_direct(d) + ["Give the user the direct link and its notes."])
 
 
+def _source_for(file_id: str, url: str):
+    """The best file on the server for this video: a download, else the analysis copy. Returns
+    (path, title, url, note) or None."""
+    import downloads
+
+    f = downloads.find_file(file_id, url)
+    if f:
+        return f["path"], f["title"], f.get("url") or url, "", f["key"]
+    if url:
+        cached = downloads.analysis_copy(url)
+        if cached:
+            jobs.touch(jobs.video_key(url))
+            return cached[0], cached[1], url, "Made from the analyzed copy (about 720p, modest quality).", \
+                jobs.video_key(url)
+    return None
+
+
+@mcp.tool(
+    title="Edit or convert a video",
+    description=(
+        "Edit/convert a video already on the user's server (downloaded or analyzed), with NO new download. "
+        "action: clip (start, end) | compress (target_mb, e.g. 16 for WhatsApp, or height) | resize (height) | "
+        "audio (audio_format mp3/m4a/opus/wav/flac; optional start/end) | mute (remove sound) | frame (screenshot "
+        "at 'at', e.g. '0:42') | gif (start, end; max 30 s; optional width). Use for follow-ups like 'make it "
+        "smaller', 'send only 1:00–1:30', 'as mp3', 'screenshot at 0:42', 'make a GIF'. Identify the video by "
+        "file_id (from earlier results / my_files) or url. Returns the new file with a link; deliver() can then "
+        "send it to Drive. Long edits continue in the background: call again with the same arguments."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
+)
+async def transform(action: str, file_id: str = "", url: str = "", start: str = "", end: str = "",
+                    target_mb: float = 0, height: int = 0, audio_format: str = "", at: str = "",
+                    width: int = 0) -> list:
+    import downloads
+    import edits
+    import tasks
+
+    src = _source_for(file_id, url)
+    if not src:
+        raise ToolError("❌ That video isn't on the server (never downloaded/analyzed, or already cleaned up). "
+                        "Call download_video(url=...) first, then transform. my_files() shows what's there.")
+    path, title, vurl, note, skey = src
+    params = {"start": start, "end": end, "target_mb": target_mb, "height": height, "audio_format": audio_format,
+              "at": at, "width": width}
+    try:
+        duration = downloads.sync_report(path)["duration"] or media.probe_duration(path)
+        args, out, desc = edits.plan(path, title, action, params, duration, downloads.download_dir())
+    except ValueError as e:
+        raise ToolError(f"❌ {e}")
+    a = parse_time(start) if start else 0
+    b = parse_time(end) if end else duration
+    total = 1 if action == "frame" else max(1.0, b - a)
+
+    def work(task):
+        made = edits.run(args, out, total, task.set_progress)
+        target = float(target_mb or 0)
+        if action == "compress" and target and made.stat().st_size > target * 1e6:
+            # still too big (complex video): re-encode once with a proportionally lower bitrate
+            factor = target * 1e6 / made.stat().st_size * 0.95
+            task.set_progress(f"first pass was {made.stat().st_size / 1e6:.1f} MB; re-encoding smaller")
+            args2, _, _ = edits.plan(path, title, action, {**params, "_factor": factor}, duration,
+                                     downloads.download_dir())
+            made = edits.run(args2, out, total, task.set_progress)
+        rep = downloads.sync_report(made) if made.suffix in (".mp4", ".mkv", ".webm") else \
+            {"has_video": made.suffix == ".gif", "has_audio": made.suffix not in (".gif", ".jpg"), "ok": True,
+             "offset": 0, "duration": total}
+        downloads.remember(vurl, {"transform": action, **params}, [{"path": str(made), "sync": rep}],
+                           f"{title} ({desc})", remote=TRANSPORT["mode"] == "http", key=skey)
+        return made
+
+    key = f"edit:{downloads.file_id(path)}:{action}:{json.dumps(params, sort_keys=True)}"
+    task = tasks.start(key, f"edit: {action} {title[:30]}", work)
+    deadline = time.time() + float(CFG["tool_time_budget_seconds"])
+    while task.running and time.time() < deadline:
+        await anyio.sleep(0.5)
+    if task.running:
+        return [f"⏳ Working on it ({desc}) — nothing has failed. Progress: {task.progress or 'starting'}. "
+                "Call transform again with the same arguments in ~30-60 s to get the file."]
+    if task.error:
+        tasks.forget(key)
+        raise ToolError(failure_text("edit", task.error))
+    made: Path = task.result
+    fid = downloads.file_id(made)
+    base = TRANSPORT.get("base") if TRANSPORT["mode"] == "http" else None
+    from urllib.parse import quote
+    lines = [f"✅ {desc}: {made.name} ({downloads.human_size(made.stat().st_size)}; file_id {fid})"]
+    if note:
+        lines.append(f"Note: {note} For best quality, download_video(url) first and transform that.")
+    if base:
+        lines.append(f"⬇ Download link: {base}/dl/{downloads.make_link(made)}/{quote(made.name)}")
+    else:
+        lines.append(f"📁 Saved at: {made}")
+    lines += download_followups(vurl, fid, bool(base))
+    out_items: list = ["\n".join(lines)]
+    if made.suffix == ".jpg":
+        out_items.append(Image(data=made.read_bytes(), format="jpeg"))
+    return out_items
+
+
+@mcp.tool(
+    title="Get the transcript",
+    description=(
+        "Full speech transcript of a video (from its analysis; runs the analysis if needed). format: text "
+        "(timestamped lines, default) | plain (no timestamps) | srt | vtt (subtitle files, saved with a download "
+        "link). Use for 'full transcript', 'what exactly did they say', 'subtitles file', or to translate/quote it."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+)
+async def get_transcript(url: str, format: str = "text", ctx: Context = None) -> str:
+    import downloads
+
+    fmt = (format or "text").lower()
+    if fmt not in ("text", "plain", "srt", "vtt"):
+        raise ToolError("❌ format must be text, plain, srt or vtt")
+    try:
+        media.validate_url(url)
+    except media.StageError as e:
+        raise ToolError(failure_text("input", e.failure))
+    job = jobs.get_job(url, True, before_new=check_rate_limit)
+    deadline = time.time() + float(CFG["tool_time_budget_seconds"])
+    await wait_until(job, lambda: job.transcribed.is_set(), deadline, ctx)
+    if job.error:
+        raise_job_error(job)
+    if not job.transcribed.is_set():
+        return (f"⏳ Transcribing — nothing has failed (about {int(job.eta_transcript())} s left). "
+                "Call get_transcript again with the same arguments shortly.")
+    segs = job.segs or []
+    title = job.info.get("title") or url
+    if not segs:
+        return f"No speech was found in '{title}' (music/visuals only, or no audio)."
+
+    def ts(s, sep):
+        h, rem = divmod(max(s, 0.0), 3600)
+        m, sec = divmod(rem, 60)
+        return f"{int(h):02d}:{int(m):02d}:{int(sec):02d}{sep}{int((sec % 1) * 1000):03d}"
+
+    if fmt in ("text", "plain"):
+        body = "\n".join((f"[{fmt_ts(a)}] " if fmt == "text" else "") + t for a, _, t in segs)
+        head = f"Transcript of '{title}' ({len(segs)} lines; source: {job.source}; language {job.lang}):\n"
+        if len(body) <= 40000:
+            return head + body
+        fmt = "txt_long"
+    # subtitle/long-text file
+    outdir = downloads.download_dir()
+    stem = "".join("_" if c in '<>:"/\\|?*' else c for c in title)[:80]
+    if fmt == "srt":
+        content = "\n".join(f"{i}\n{ts(a, ',')} --> {ts(b, ',')}\n{t}\n" for i, (a, b, t) in enumerate(segs, 1))
+        out = outdir / f"{stem}.srt"
+    elif fmt == "vtt":
+        content = "WEBVTT\n\n" + "\n".join(f"{ts(a, '.')} --> {ts(b, '.')}\n{t}\n" for a, b, t in segs)
+        out = outdir / f"{stem}.vtt"
+    else:
+        content = "\n".join(f"[{fmt_ts(a)}] {t}" for a, _, t in segs)
+        out = outdir / f"{stem} (transcript).txt"
+    out.write_text(content, encoding="utf-8")
+    downloads.remember(url, {"transcript": fmt}, [{"path": str(out), "sync": {}}], f"{title} ({fmt} transcript)",
+                       remote=TRANSPORT["mode"] == "http")
+    base = TRANSPORT.get("base") if TRANSPORT["mode"] == "http" else None
+    from urllib.parse import quote
+    where = f"{base}/dl/{downloads.make_link(out)}/{quote(out.name)}" if base else str(out)
+    return (f"✅ {fmt.upper() if fmt != 'txt_long' else 'Transcript'} file for '{title}' ({len(segs)} lines; "
+            f"file_id {downloads.file_id(out)}): {where}\n"
+            + ("Preview:\n" + "\n".join(content.splitlines()[:12]) if fmt != "txt_long" else
+               "The transcript is long, so it was saved as a file; the first lines:\n" + content[:2000]))
+
+
+@mcp.tool(
+    title="Manage files and jobs",
+    description=(
+        "action: delete (remove a downloaded file from the PC and its cloud copy now) | keep (keep a file longer "
+        "than the automatic 24 h cleanup: days, default 7) | cancel (stop a download that is still running for "
+        "that url) | forget (delete the cached analysis of a url). Identify by file_id or url. Use for 'delete "
+        "it', 'keep this one', 'stop downloading', 'remove everything about that video'."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
+)
+async def manage(action: str, file_id: str = "", url: str = "", days: int = 7) -> str:
+    import downloads
+
+    action = (action or "").lower()
+    if action == "cancel":
+        key = jobs.video_key(url) if url else ""
+        hits = [j for j in downloads.running_jobs() if not url or jobs.video_key(j.url) == key]
+        if not hits:
+            return "Nothing is downloading for that video right now."
+        for j in hits:
+            j.cancel_requested = True
+        return f"⏹ Cancelling {len(hits)} running download(s); partial files are discarded."
+    if action == "forget":
+        if not url:
+            raise ToolError("❌ forget needs the video's url")
+        d = jobs.CACHE_DIR / jobs.video_key(url)
+        jobs._jobs.pop(d.name, None)
+        shutil.rmtree(d, ignore_errors=True)
+        return "🗑 Deleted the cached analysis (transcript, frames, analysis copy) for that video."
+    targets = ([downloads.find_file(file_id)] if file_id else
+               [f for f in downloads.list_files() if url and f["key"] == jobs.video_key(url)])
+    targets = [t for t in targets if t]
+    if not targets:
+        raise ToolError("❌ No matching file on the server. my_files() lists what's there.")
+    if action == "delete":
+        out = []
+        for t in targets:
+            removed = await anyio.to_thread.run_sync(downloads.delete_file, t["path"])
+            out.append(f"🗑 {t['title'][:60]}: deleted {', '.join(removed) or 'nothing (already gone)'}")
+        return "\n".join(out)
+    if action == "keep":
+        until = time.time() + max(1, int(days)) * 86400
+        for t in targets:
+            downloads.set_file_field(t["path"], keep_until=until)
+        return (f"📌 Kept {len(targets)} file(s) for {int(days)} more day(s) "
+                f"(until {time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}); cloud copies still follow "
+                "cloud_keep_hours.")
+    raise ToolError("❌ action must be delete, keep, cancel or forget")
+
+
 @mcp.tool(
     title="My files on the server",
     description=(
@@ -631,10 +872,16 @@ async def deliver(file_id: str = "", url: str = "", via: str = "cloud") -> str:
 async def my_files() -> str:
     import downloads
 
+    import tasks
+
     now = time.time()
     keep = float(CFG.get("download_keep_hours_after_fetch", 24)) * 3600
     maxu = float(CFG.get("download_unfetched_max_days", 7)) * 86400
-    lines = ["Downloads on the server (newest first):"]
+    busy = [f"- downloading: {j.title or j.url} — {j.stage} {j.progress}" for j in downloads.running_jobs()]
+    busy += [f"- analyzing: {j.info.get('title') or j.url} — {j.stage}" for j in jobs._jobs.values() if not j.done]
+    busy += [f"- {t.label} — {t.progress or 'working'}" for t in tasks.running()]
+    lines = (["In progress (call the same tool again to collect results):", *busy, ""] if busy else []) + \
+        ["Downloads on the server (newest first):"]
     for f in downloads.list_files()[:30]:
         if f["remote"]:
             left = (f["fetched"] + keep - now) if f["fetched"] else (f["created"] + maxu - now)
@@ -643,9 +890,11 @@ async def my_files() -> str:
         else:
             when = "local file (kept)"
         o = f["opts"]
+        kind = (f"edit: {o['transform']}" if o.get("transform") else f"{o['transcript']} transcript"
+                if o.get("transcript") else f"{o.get('quality')} {o.get('mode')}")
         lines.append(f"- {f['id']}: {f['title'][:70]} | {downloads.human_size(f['path'].stat().st_size)} | "
-                     f"{o.get('quality')} {o.get('mode')} | {when}" + (" | ☁ in cloud" if f.get("cloud") else "")
-                     + (f" | {f['url']}" if f.get("url") else ""))
+                     f"{kind} | {when}" + (" | ☁ in cloud" if f.get("cloud") else "")
+                     + (f" | {f['url']}" if str(f.get("url", "")).startswith("http") else ""))
     if len(lines) == 1:
         lines.append("- (none)")
     lines.append("")

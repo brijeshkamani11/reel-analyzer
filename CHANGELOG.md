@@ -7,7 +7,14 @@
   the server. Every result ends with exact follow-up calls, and the server instructions tell Claude that files
   live on the user's server (Claude's own Drive/other connectors can't reach them)
 - Tailscale note now tells direct vs relayed connections (relays are slow; suggests a Drive link)
-- 53 offline tests
+- **Request-to-tool map** in the server instructions, covering every common follow-up
+- New `transform` (clip, compress to a size, resize, audio, mute, frame/screenshot, gif) on files already on the
+  server; compress never exceeds the target and explains when a size is impossible
+- New `get_transcript` (text, plain, srt, vtt) and `manage` (delete, keep longer, cancel, forget)
+- Uploads and edits run as background tasks with live progress ("call again" pattern); Drive uploads get
+  unique names, and rclone retries are logged
+- `my_files` shows work in progress; README rewritten around "what you can ask"
+- 57 offline tests
 
 ## v0.3.1 — 2026-12-06 · Faster delivery, Google Drive, automatic cleanup
 

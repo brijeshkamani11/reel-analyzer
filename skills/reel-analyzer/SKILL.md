@@ -1,6 +1,6 @@
 ---
 name: reel-analyzer
-description: Watch, understand and download videos from links through the Reel Analyzer connector (tools analyze_video, look_closer, find_videos, download_video, preferences, status, diagnose, maintenance). Use this skill whenever the user shares or mentions a video link (Instagram Reel or post, YouTube video or Short, Facebook, X/Twitter, TikTok, Vimeo, news or any web page with a video, short links like bit.ly, or direct .mp4/.m3u8/.mpd links), even a bare link pasted or shared from a phone app with no other text. Also use it when they ask to watch, summarize, transcribe, translate, explain, critique or break down a video (hook, script, on-screen text, what's shown at a moment), or to download, save, convert, clip, or extract audio/mp3 from a video, or ask what qualities or formats are available, or say the video connector isn't working.
+description: Watch, understand, download, edit and deliver videos from links via the Reel Analyzer connector (analyze_video, look_closer, get_transcript, find_videos, download_video, deliver, transform, my_files, manage, preferences, status, diagnose, maintenance). Use it whenever the user shares or mentions a video link (Instagram Reel, YouTube video/Short, Facebook, X, TikTok, Vimeo, any web page with a video, short links, .mp4/.m3u8 links), even a bare link shared from a phone app. Also when they ask to watch, summarize, transcribe, translate or break down a video (hook, script, on-screen text, a moment), to download, save, clip, compress or convert one (mp3, WhatsApp size, GIF, screenshot), and for follow-ups about a video from earlier in the chat (Drive link, slow or expired link, delete or keep it, is it done), or when the video connector is not working.
 ---
 
 # Reel Analyzer
@@ -17,7 +17,10 @@ quality and format the user wants.
 | `find_videos(url)` | What's at a link: how many videos, qualities, sizes, audio tracks, subtitles, DRM/live flags |
 | `download_video(url, ...)` | Saving the file, a clip, or the audio only |
 | `deliver(file_id or url, via)` | Sending an **already downloaded** file again: Drive link (`cloud`), new server link, or direct link. No re-download |
-| `my_files()` | What's on the server: downloads (file_id, links, time left) and analyzed videos |
+| `my_files()` | What's on the server: work in progress, downloads (file_id, links, time left) and analyzed videos |
+| `transform(action, file_id or url, …)` | Editing a file already on the server: clip, compress (to a size), resize, audio, mute, frame (screenshot), gif |
+| `get_transcript(url, format)` | Full transcript as text, or an SRT/VTT subtitle file |
+| `manage(action, file_id or url)` | delete now, keep longer, cancel a running download, forget an analysis |
 | `preferences(action, ...)` | Remembering lasting choices ("always 720p", "summaries in Hindi") |
 | `status()` / `diagnose()` | Quick health summary / full live check of every dependency |
 | `maintenance(action)` | `update_ytdlp`, `clear_cache`, `restart_server`. Only with the user's OK |
@@ -44,13 +47,19 @@ or move them, so never reach for those, and never say a file "can't be uploaded"
 
 | Follow-up | Call |
 |---|---|
-| "give me a Drive link", "the link is slow" | `deliver(file_id=…, via="cloud")` (file_id from the earlier result) |
+| "give me a Drive link", "the link is slow", "link expired" | `deliver(file_id=…, via="cloud")` (file_id from the earlier result) |
 | "send the link again", "new link" | `deliver(file_id=…, via="server")` |
 | "now analyze it", "what does it say" | `analyze_video(url=…)`: reuses the downloaded file |
-| "just the audio" | `download_video(url=…, mode="audio_only")` |
-| "the video from before", unsure which | `my_files()`, then the matching call |
+| "full transcript", "exact words", "subtitles file" | `get_transcript(url=…, format="text"\|"srt")` |
+| "make it smaller", "for WhatsApp" | `transform(file_id=…, action="compress", target_mb=16)`; if it can't fit, offer a clip or a Drive link |
+| "only 1:00–1:30", "cut the intro" | `transform(file_id=…, action="clip", start=…, end=…)` |
+| "just the audio", "as mp3" | `transform(file_id=…, action="audio")` (or `download_video(url, mode="audio_only")` if nothing is on the server yet) |
+| "screenshot at 0:42", "make a GIF", "remove the sound", "720p version" | `transform(… action="frame"\|"gif"\|"mute"\|"resize")` |
+| "is it done?", "the video from before", unsure which | `my_files()`, then the matching call |
+| "delete it", "keep this one", "stop downloading" | `manage(action="delete"\|"keep"\|"cancel", …)` |
 
-Every tool result ends with a **Follow-ups** list of exact calls; prefer those.
+Every tool result ends with a **Follow-ups** list of exact calls; prefer those. Long edits and uploads answer
+"⏳ … call again": call the same tool with the same arguments after the suggested wait.
 
 ## 2. Ask only what changes the outcome
 

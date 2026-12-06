@@ -237,18 +237,34 @@ def cloud_upload(path: Path, on_progress=None) -> str:
         lines = [l for l in stderr.splitlines() if "NOTICE" not in l and l.strip()]
         return " | ".join(lines)[-400:] or stderr[-400:]
 
+    import hashlib
     import re as _re
-    proc = subprocess.Popen([*exe, "copy", str(path), dest, "--stats", "2s", "--stats-one-line", "-v"],
+
+    from config import log
+    # unique name in the cloud folder (never collides with / replaces an older upload)
+    remote_name = f"{path.stem} [{hashlib.sha1(str(path).encode()).hexdigest()[:6]}]{path.suffix}"
+    proc = subprocess.Popen([*exe, "copyto", str(path), f"{dest}/{remote_name}", "--stats", "2s",
+                             "--stats-one-line", "-v"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                             text=True, errors="replace")
     tail: list[str] = []
+    retries: list[str] = []
     for line in proc.stderr:  # stream progress while uploading
         tail = (tail + [line])[-40:]
+        if "ERROR" in line or _re.search(r"Attempt \d+/\d+ failed", line):
+            retries.append(line.strip()[-200:])  # rclone retries silently; keep the reason visible
+            log.warning("rclone: %s", line.strip())
         m = _re.search(r"([\d.]+ \w?i?B) / ([\d.]+ \w?i?B), (\d+)%, ([\d.]+ \w?i?B/s), ETA (\S+)", line)
         if m and on_progress:
-            on_progress(f"{m.group(3)}% of {m.group(2)}, {m.group(4)}, about {m.group(5)} left")
+            again = f" (retry after a problem: {retries[-1][-80:]})" if retries else ""
+            on_progress(f"{m.group(3)}% of {m.group(2)}, {m.group(4)}, about {m.group(5)} left{again}")
     if proc.wait(timeout=7200):
         raise RuntimeError(f"rclone upload failed: {errors(''.join(tail))}")
+    if retries:
+        import health
+        health.record("cloud_upload", True, f"rclone had to retry: {retries[0][-200:]}",
+                      "Usually a temporary Drive/network hiccup; if it repeats, run diagnose.")
+    path = path.with_name(remote_name)  # the link below refers to the uploaded name
     hours = int(CFG.get("download_link_hours", 24))
     r = subprocess.run([*exe, "link", f"{dest}/{path.name}", "--expire", f"{hours}h"],
                        capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)

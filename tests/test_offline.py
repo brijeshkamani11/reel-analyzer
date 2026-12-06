@@ -219,7 +219,100 @@ def test_stdio_mode_lists_all_tools():
             return sorted(t.name for t in (await c.list_tools()).tools)
 
     assert asyncio.run(go()) == ["analyze_video", "deliver", "diagnose", "download_video", "find_videos",
-                                 "look_closer", "maintenance", "my_files", "preferences", "status"]
+                                 "get_transcript", "look_closer", "maintenance", "manage", "my_files",
+                                 "preferences", "status", "transform"]
+
+
+def _downloaded(tmp_path, monkeypatch, url="https://www.youtube.com/watch?v=EDITtest001", seconds=6):
+    import downloads
+
+    monkeypatch.setattr(downloads, "INDEX", tmp_path / "index.json")
+    monkeypatch.setitem(config.CFG, "download_dir", str(tmp_path / "dl"))
+    v = _make_av(tmp_path / "source.mp4", seconds)
+    downloads.remember(url, downloads.normalize({}), [{"path": str(v), "sync": downloads.sync_report(v)}],
+                       "Test clip", remote=True)
+    return url, downloads.file_id(v)
+
+
+def test_transform_followups_work_on_the_existing_file(tmp_path, monkeypatch):
+    import asyncio
+
+    import downloads
+
+    url, fid = _downloaded(tmp_path, monkeypatch)
+    clip = asyncio.run(server.transform("clip", file_id=fid, start="0:01", end="0:03"))[0]
+    assert "✅ clip" in clip and "file_id" in clip
+    made = [f for f in downloads.list_files() if "[clip" in f["path"].name][0]
+    assert abs(downloads.sync_report(made["path"])["duration"] - 2) < 0.3  # exact 2 s cut
+
+    small = asyncio.run(server.transform("compress", url=url, target_mb=0.2))[0]
+    out = [f for f in downloads.list_files() if "MB]" in f["path"].name][0]
+    assert "compressed" in small and out["path"].stat().st_size <= 0.2e6  # never over the requested size
+
+    with pytest.raises(Exception, match="can't fit"):  # impossible target: honest answer, not an oversized file
+        asyncio.run(server.transform("compress", file_id=fid, target_mb=0.01))
+
+    shot = asyncio.run(server.transform("frame", file_id=fid, at="0:02"))
+    assert len(shot) == 2 and shot[1].__class__.__name__ == "Image"  # Claude sees the screenshot
+
+    for action, ext in (("gif", ".gif"), ("audio", ".mp3"), ("mute", ".mp4")):
+        res = asyncio.run(server.transform(action, file_id=fid, start="0", end="0:02"))[0]
+        assert "✅" in res, res
+        assert any(f["path"].suffix == ext for f in downloads.list_files())
+
+    with pytest.raises(Exception, match="isn't on the server"):
+        asyncio.run(server.transform("clip", url="https://www.youtube.com/watch?v=NOPEnope001", start="1"))
+    with pytest.raises(Exception, match="action must be"):
+        asyncio.run(server.transform("explode", file_id=fid))
+
+
+def test_get_transcript_text_and_srt_from_cached_analysis(tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setitem(config.CFG, "download_dir", str(tmp_path / "dl"))
+    url = "https://www.youtube.com/watch?v=TRANScript1"
+    d = config.CACHE_DIR / jobs.video_key(url)
+    d.mkdir(parents=True, exist_ok=True)
+    _make_av(d / "video.mp4", 2)
+    (d / "meta.json").write_text(json.dumps({"info": {"title": "Talk"}, "duration": 2, "video": "video.mp4",
+                                             "created": time.time()}))
+    (d / "transcript.json").write_text(json.dumps({"segs": [[0.0, 1.2, "Hello there"], [1.2, 2.0, "General Kenobi"]],
+                                                   "lang": "en", "source": "test"}))
+    jobs._jobs.pop(d.name, None)
+    text = asyncio.run(server.get_transcript(url))
+    assert "[0:00] Hello there" in text and "General Kenobi" in text
+    srt = asyncio.run(server.get_transcript(url, format="srt"))
+    assert "00:00:00,000 --> 00:00:01,200" in srt and ".srt" not in srt or "file_id" in srt
+
+
+def test_manage_keep_delete_and_forget(tmp_path, monkeypatch):
+    import asyncio
+
+    import downloads
+
+    url, fid = _downloaded(tmp_path, monkeypatch, "https://www.youtube.com/watch?v=MANAGEtest1")
+    kept = asyncio.run(server.manage("keep", file_id=fid, days=3))
+    assert "Kept 1 file" in kept
+    f = downloads.find_file(fid)
+    assert f and downloads.list_files()[0]["id"] == fid
+    # kept files survive cleanup even if long downloaded
+    downloads.set_file_field(f["path"], fetched=time.time() - 48 * 3600)
+    assert downloads.cleanup_downloads() == []
+    gone = asyncio.run(server.manage("delete", file_id=fid))
+    assert "file on the PC" in gone and downloads.find_file(fid) is None
+    assert "Nothing is downloading" in asyncio.run(server.manage("cancel", url=url))
+    d = config.CACHE_DIR / jobs.video_key(url)
+    d.mkdir(parents=True, exist_ok=True)
+    assert "Deleted the cached analysis" in asyncio.run(server.manage("forget", url=url)) and not d.exists()
+
+
+def test_intent_map_covers_common_followups():
+    assert server.INTENT_MAP in server.mcp.instructions
+    text = server.INTENT_MAP
+    for phrase, tool in (("Google Drive link", "deliver"), ("WhatsApp", "transform"), ("screenshot", "transform"),
+                         ("subtitles", "get_transcript"), ("stop the download", "manage"), ("is it done", "my_files")):
+        line = next(l for l in text.splitlines() if phrase in l)
+        assert tool in line, (phrase, line)
 
 
 def test_followup_deliver_reuses_existing_file_and_cloud_link(tmp_path, monkeypatch):
@@ -234,7 +327,7 @@ def test_followup_deliver_reuses_existing_file_and_cloud_link(tmp_path, monkeypa
     monkeypatch.setattr(delivery, "cloud_ready", lambda: (True, "gdrive:Test"))
     uploads = []
 
-    def fake_upload(p):
+    def fake_upload(p, on_progress=None):
         uploads.append(p)
         return "https://drive.google.com/open?id=FAKE123"
 

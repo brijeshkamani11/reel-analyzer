@@ -244,15 +244,18 @@ def _load_index() -> dict:
         return {}
 
 
-def remember(url: str, opts: dict, files: list[dict], title: str, remote: bool = True) -> None:
+def remember(url: str, opts: dict, files: list[dict], title: str, remote: bool = True,
+             key: str | None = None) -> None:
     """Record a finished download. remote=True: made for a remote user (phone / claude.ai over HTTP),
-    so the retention rules apply; remote=False: a local user's own saved file, never auto-deleted."""
+    so the retention rules apply; remote=False: a local user's own saved file, never auto-deleted.
+    key: group under this video (for edits of files whose original link wasn't recorded)."""
+    key = key or video_key(url)
     with _index_lock:
         idx = _load_index()
-        entries = [e for e in idx.get(video_key(url), []) if e["opts"] != opts]
+        entries = [e for e in idx.get(key, []) if e["opts"] != opts]
         entries.append({"opts": opts, "title": title, "created": time.time(), "remote": remote, "url": url,
                         "files": [{"path": f["path"], "sync": f["sync"], "fetched": None} for f in files]})
-        idx[video_key(url)] = entries[-10:]
+        idx[key] = entries[-10:]
         INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
 
 
@@ -332,6 +335,8 @@ def cleanup_downloads(now: float | None = None) -> list[str]:
                 if e.get("remote", True):
                     for f in e["files"]:
                         p = Path(f["path"])
+                        if f.get("keep_until", 0) > now:  # the user asked to keep it longer
+                            continue
                         fetched = f.get("fetched")
                         expired = (fetched and now - fetched > keep_after) or \
                                   (not fetched and now - e.get("created", now) > max_unfetched)
@@ -423,7 +428,11 @@ class DownloadJob:
         self.info: dict = {}
         self.dir = download_dir()
 
+    cancel_requested = False
+
     def _hook(self, d: dict) -> None:
+        if self.cancel_requested:  # manage(action='cancel'): stop yt-dlp at the next chunk
+            raise yt_dlp.utils.DownloadCancelled("Cancelled by the user")
         if d.get("status") == "downloading":
             got = d.get("downloaded_bytes") or 0
             tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -559,6 +568,36 @@ def get_job(url: str, opts: dict, before_new=None, remote: bool = True) -> Downl
         _jobs[key] = j
     threading.Thread(target=j.run, name=f"dl-{key}", daemon=True).start()
     return j
+
+
+def running_jobs() -> list[DownloadJob]:
+    return [j for j in _jobs.values() if not j.done.is_set()]
+
+
+def delete_file(path: Path) -> list[str]:
+    """Delete a downloaded file from the PC (and its cloud copy) and forget it. Returns what was removed."""
+    removed = []
+    import delivery
+    entry = next((f for f in list_files() if f["path"] == path), None)
+    if entry and entry.get("cloud"):
+        ok, remote = delivery.cloud_ready()
+        if ok:
+            r = subprocess.run([delivery.rclone_exe(), *delivery.rclone_config(), "deletefile",
+                                f"{remote.rstrip('/')}/{path.name}"],
+                               capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=120)
+            if r.returncode == 0:
+                removed.append("cloud copy")
+    if path.exists():
+        path.unlink()
+        removed.append("file on the PC")
+    with _index_lock:
+        idx = _load_index()
+        for key in list(idx):
+            idx[key] = [e for e in idx[key] if not any(Path(f["path"]) == path for f in e["files"])]
+            if not idx[key]:
+                idx.pop(key)
+        INDEX.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+    return removed
 
 
 def human_size(n: int) -> str:
