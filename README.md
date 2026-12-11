@@ -9,6 +9,7 @@ Facebook, X, TikTok, Vimeo, news sites, web pages, short links and raw HLS/DASH 
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)
 ![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2.svg)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-lightgrey.svg)
+[![M8ven Verified](https://m8ven.ai/badge/mcp/brijeshkamani11-reel-analyzer-vc3hkc?variant=verified&v=99e2087d34e15e118c62a069ab5a21f1)](https://m8ven.ai/mcp/brijeshkamani11-reel-analyzer-vc3hkc?s=readme)
 
 An [MCP](https://modelcontextprotocol.io) server that you run on your own computer (or a server). Share a
 video link with Claude, even from the phone app's **Share** button:
