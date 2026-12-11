@@ -280,6 +280,19 @@ def list_files() -> list[dict]:
     return sorted(out, key=lambda x: x["created"], reverse=True)
 
 
+def free_path(path: Path, key: str) -> Path:
+    """A path to write a new file for video `key` without replacing anything else: `path` itself when it's free or
+    already holds this video's own earlier output (rewriting it gives the same file again), otherwise the first free
+    `name (2).ext`, `name (3).ext`, ... The download folder is shared with the user's own files and with other
+    videos that have the same title."""
+    own = {f["path"] for f in list_files() if f["key"] == key}
+    candidate, n = path, 1
+    while candidate.exists() and candidate not in own:
+        n += 1
+        candidate = path.with_name(f"{path.stem} ({n}){path.suffix}")
+    return candidate
+
+
 def find_file(fid: str = "", url: str = "") -> dict | None:
     """By file ID, or the newest full download of a link (falls back to any download of it)."""
     files = list_files()
