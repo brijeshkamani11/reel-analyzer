@@ -8,7 +8,11 @@
   `look_closer` gives slides at full resolution, `get_transcript` gives caption + speech, `find_videos` lists slides
 - Analyzed posts are reused by downloads and follow-ups (one Instagram request per post); music-only video slides no
   longer show invented speech ("Thank you.")
-- 60 offline tests
+- Tool hints: every tool now declares all four MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+  `openWorldHint`) to match what it does, as M8ven's check suggested. `get_transcript` is no longer marked
+  read-only (it saves srt/vtt/long transcripts as files), and `maintenance` is marked destructive (`clear_cache`,
+  `restart_server`)
+- 62 offline tests
 
 ## v0.3.3 — 2026-12-06 · Feedback, reviews and problem reports
 

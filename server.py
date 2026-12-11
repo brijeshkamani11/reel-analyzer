@@ -468,7 +468,7 @@ async def download_post(url: str, slides: str, delivery: str, mode: str) -> str:
         "10 min, 24 longer; max 32). prefer_captions: use YouTube's own captions when available. "
         "Long videos may return a partial result first: call again with the same link to get the rest."
     ),
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def analyze_video(url: str, frames: int = 0, prefer_captions: bool = True,
                         ctx: Context = None) -> list:
@@ -536,7 +536,7 @@ async def analyze_video(url: str, frames: int = 0, prefer_captions: bool = True,
         "follow-up questions about a specific moment, fast cuts, or small on-screen text. start/end accept "
         "seconds (12.5) or m:ss ('0:12'). frames: 1-16 (default 8)."
     ),
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def look_closer(url: str, start: str, end: str, frames: int = 8, ctx: Context = None) -> list:
     t0 = time.time()
@@ -622,7 +622,7 @@ async def look_closer(url: str, start: str, end: str, frames: int = 8, ctx: Cont
         "audio track, subtitle language and delivery type (direct, HLS, DASH). Use before "
         "download_video so the user can choose."
     ),
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def find_videos(url: str) -> str:
     import discover
@@ -698,7 +698,7 @@ async def find_videos(url: str) -> str:
         "saved file path and, for remote users, an expiring download link. Big files may need a second "
         "call to collect the result. DRM-protected and still-live streams are refused."
     ),
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
 )
 async def download_video(url: str, quality: str = "", container: str = "", mode: str = "video+audio",
                          audio_format: str = "", subtitles: bool = False, start: str = "", end: str = "",
@@ -853,7 +853,7 @@ def analysis_followups(url: str) -> list[str]:
         "server (fresh download link) | direct (the site's own file link, if it allows). Files live on the server: "
         "Claude's own Google Drive or other connectors cannot access them, so always use this tool for Drive."
     ),
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
 )
 async def deliver(file_id: str = "", url: str = "", via: str = "cloud") -> str:
     import delivery as dlv
@@ -959,7 +959,7 @@ def _source_for(file_id: str, url: str):
         "file_id (from earlier results / my_files) or url. Returns the new file with a link; deliver() can then "
         "send it to Drive. Long edits continue in the background: call again with the same arguments."
     ),
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 async def transform(action: str, file_id: str = "", url: str = "", start: str = "", end: str = "",
                     target_mb: float = 0, height: int = 0, audio_format: str = "", at: str = "",
@@ -1040,7 +1040,7 @@ async def transform(action: str, file_id: str = "", url: str = "", start: str = 
         "(timestamped lines, default) | plain (no timestamps) | srt | vtt (subtitle files, saved with a download "
         "link). Use for 'full transcript', 'what exactly did they say', 'subtitles file', or to translate/quote it."
     ),
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def get_transcript(url: str, format: str = "text", ctx: Context = None) -> str:
     import downloads
@@ -1113,7 +1113,7 @@ async def get_transcript(url: str, format: str = "text", ctx: Context = None) ->
         "that url) | forget (delete the cached analysis of a url). Identify by file_id or url. Use for 'delete "
         "it', 'keep this one', 'stop downloading', 'remove everything about that video'."
     ),
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
 )
 async def manage(action: str, file_id: str = "", url: str = "", days: int = 7) -> str:
     import downloads
@@ -1162,7 +1162,7 @@ async def manage(action: str, file_id: str = "", url: str = "", days: int = 7) -
         "they're kept) and analyzed videos (cached for follow-ups). Use when the user refers to an earlier video "
         "('the one from before', 'send it again', 'that SRK video') or asks what's stored."
     ),
-    annotations=ToolAnnotations(readOnlyHint=True),
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 async def my_files() -> str:
     import downloads
@@ -1234,7 +1234,7 @@ async def my_files() -> str:
         "default_delivery (auto/direct/cloud/server), notes. "
         "Call set when the user states a lasting preference ('always 720p', 'summaries in Hindi')."
     ),
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 async def preferences(action: str = "get", default_quality: str | None = None, default_container: str | None = None,
                       default_audio_format: str | None = None, summary_language: str | None = None,
@@ -1293,7 +1293,7 @@ FEEDBACK_HOWTO = (
         "'what happened to my report?'. Before submitting, understand and improve the user's report: clear title, "
         "summary, expected vs actual, the link/file involved, and confirm the draft with them."
     ),
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
 )
 async def feedback(action: str = "submit", kind: str = "", title: str = "", summary: str = "",
                    user_words: str = "", expected: str = "", actual: str = "", steps: str = "", url: str = "",
@@ -1429,7 +1429,7 @@ def send_feedback(what: str = "") -> str:
         "(expiry), yt-dlp version, cache, last success/failure of each stage and recent errors with "
         "how to fix them. check_url (optional): also test reading that link's page right now."
     ),
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def status(check_url: str = "") -> str:
     snap = health.snapshot()
@@ -1479,7 +1479,7 @@ async def status(check_url: str = "") -> str:
         "OK / WARN / FAIL with why it matters and how to fix it. Use when something fails or the user "
         "asks whether everything works."
     ),
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def diagnose(ctx: Context = None) -> str:
     import doctor
@@ -1503,7 +1503,7 @@ def _schedule_exit(code: int, delay: float = 1.5) -> None:
         "'update_ytdlp' (update the downloader when sites change, then auto-restart), "
         "'clear_cache' (delete cached videos), 'restart_server' (reload settings/cookies)."
     ),
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
 )
 async def maintenance(action: str) -> str:
     action = action.strip().lower()
