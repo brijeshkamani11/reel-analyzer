@@ -839,3 +839,23 @@ def test_instagram_photo_posts_and_carousels(tmp_path, monkeypatch):
         assert len(fetched) == 1  # analyzed once; downloads and follow-ups reuse the saved slides
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_transcript_files_never_replace_another_file(tmp_path, monkeypatch):
+    """get_transcript names files after the title: a same-named file of the user's or of another video is kept."""
+    import downloads
+
+    monkeypatch.setattr(downloads, "INDEX", tmp_path / "index.json")
+    a, b = "https://www.youtube.com/watch?v=SAMEtitle01", "https://www.youtube.com/watch?v=SAMEtitle02"
+    target = tmp_path / "Talk.srt"
+    assert downloads.free_path(target, downloads.video_key(a)) == target  # nothing there yet
+
+    target.write_text("the user's own subtitles", encoding="utf-8")  # not in the index: someone else's file
+    first = downloads.free_path(target, downloads.video_key(a))
+    assert first == tmp_path / "Talk (2).srt"
+    first.write_text("video A", encoding="utf-8")
+    downloads.remember(a, {"transcript": "srt"}, [{"path": str(first), "sync": {}}], "Talk (srt transcript)")
+
+    assert downloads.free_path(target, downloads.video_key(a)) == first  # same video again: rewrites its own file
+    assert downloads.free_path(target, downloads.video_key(b)) == tmp_path / "Talk (3).srt"  # other video, same title
+    assert target.read_text(encoding="utf-8") == "the user's own subtitles"

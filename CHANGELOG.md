@@ -12,7 +12,9 @@
   `openWorldHint`) to match what it does, as M8ven's check suggested. `get_transcript` is no longer marked
   read-only (it saves srt/vtt/long transcripts as files), and `maintenance` is marked destructive (`clear_cache`,
   `restart_server`)
-- 62 offline tests
+- Fix: `get_transcript` no longer replaces a same-named file when it saves an srt, vtt or long transcript (another
+  video with the same title, or the user's own file in the download folder); it saves `name (2).srt` instead
+- 63 offline tests
 
 ## v0.3.3 — 2026-12-06 · Feedback, reviews and problem reports
 

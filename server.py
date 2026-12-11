@@ -1093,6 +1093,7 @@ async def get_transcript(url: str, format: str = "text", ctx: Context = None) ->
     else:
         content = "\n".join(f"[{fmt_ts(a)}] {t}" for a, _, t in segs)
         out = outdir / f"{stem} (transcript).txt"
+    out = downloads.free_path(out, downloads.video_key(url))  # never replace another video's or the user's file
     out.write_text(content, encoding="utf-8")
     downloads.remember(url, {"transcript": fmt}, [{"path": str(out), "sync": {}}], f"{title} ({fmt} transcript)",
                        remote=TRANSPORT["mode"] == "http")
